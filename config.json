@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "endpointTtlMs": 45000,
+  "leaseMs": 120000,
+  "maxHandlingMs": 1800000,
+  "messageTtlMs": 86400000,
+  "maxAttempts": 5,
+  "retryBaseMs": 1000,
+  "maxBodyBytes": 65536,
+  "maxPending": 1000
+}

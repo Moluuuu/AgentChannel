@@ -1,0 +1,737 @@
+import { DatabaseSync } from 'node:sqlite';
+import { randomUUID, createHash } from 'node:crypto';
+import { mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+
+export const PROJECT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)));
+export const POLICY = JSON.parse(readFileSync(new URL('./config.json', import.meta.url), 'utf8'));
+const KINDS = ['request', 'reply', 'notice'];
+const OUTCOMES = ['completed', 'blocked', 'failed'];
+
+export class ChannelError extends Error {
+  constructor(code, message) { super(message); this.code = code; }
+}
+function requireValue(ok, code, message) { if (!ok) throw new ChannelError(code, message); }
+function string(value, name, max = 200) {
+  requireValue(typeof value === 'string' && value.trim().length > 0 && value.length <= max,
+    'INVALID_INPUT', `${name} 必须是 1..${max} 字符的非空字符串`);
+  return value;
+}
+function provider(value) {
+  string(value, 'provider', 32);
+  requireValue(/^[a-z][a-z0-9_-]*$/.test(value), 'INVALID_INPUT', 'provider 只能包含小写字母、数字、下划线和连字符');
+  return value;
+}
+function digest(value) { return createHash('sha256').update(JSON.stringify(value)).digest('hex'); }
+function memberIdFor(providerName, sessionId) {
+  return createHash('sha256').update(`${providerName}\0${sessionId}`).digest('hex').slice(0, 32);
+}
+function message(row) {
+  if (!row) return null;
+  const { fingerprint, ...rest } = row;
+  return rest;
+}
+
+function migrateManaged(db) {
+  db.exec(`
+    CREATE TABLE codex_managed (
+      member_id TEXT PRIMARY KEY REFERENCES members(id), last_error TEXT
+    );
+    CREATE TABLE codex_controller (
+      slot INTEGER PRIMARY KEY CHECK(slot=1), id TEXT NOT NULL, pid INTEGER NOT NULL,
+      heartbeat_at INTEGER NOT NULL
+    );
+    CREATE TABLE codex_runs (
+      message_id TEXT PRIMARY KEY REFERENCES messages(id), member_id TEXT NOT NULL REFERENCES members(id),
+      turn_id TEXT, started_at INTEGER, finished_at INTEGER, host_status TEXT,
+      UNIQUE(member_id,turn_id)
+    );
+    CREATE UNIQUE INDEX codex_one_active ON codex_runs(member_id) WHERE finished_at IS NULL;
+    CREATE TABLE codex_interrupts (
+      correction_id TEXT PRIMARY KEY REFERENCES messages(id), target_id TEXT NOT NULL UNIQUE REFERENCES codex_runs(message_id),
+      requested_at INTEGER NOT NULL, dispatch_at INTEGER, accepted_at INTEGER,
+      stopped_at INTEGER, correction_started_at INTEGER, last_error TEXT
+    );
+    PRAGMA user_version=4;
+  `);
+}
+
+// 同机、同一用户的协作协议。owner/lease token 用于隔离旧消费者，并非安全凭据。
+export class Channel {
+  constructor(root = PROJECT_ROOT, { dbPath, clock = Date.now, policy = POLICY, readOnly = false } = {}) {
+    requireValue(policy.schemaVersion === 1, 'CONFIG_VERSION', '通信配置 schemaVersion 必须为 1');
+    for (const key of ['endpointTtlMs', 'leaseMs', 'maxHandlingMs', 'messageTtlMs', 'maxAttempts', 'maxBodyBytes', 'maxPending'])
+      requireValue(Number.isSafeInteger(policy[key]) && policy[key] > 0, 'INVALID_CONFIG', `${key} 必须是正整数`);
+    requireValue(Number.isSafeInteger(policy.retryBaseMs) && policy.retryBaseMs >= 0,
+      'INVALID_CONFIG', 'retryBaseMs 必须是非负整数');
+    this.root = realpathSync(root);
+    this.clock = clock;
+    this.policy = policy;
+    const path = dbPath ?? join(this.root, '.agent-channel', 'channel.sqlite');
+    if (!readOnly) mkdirSync(dirname(path), { recursive: true });
+    this.db = readOnly
+      ? new DatabaseSync(path, { readOnly: true, timeout: 5000 })
+      : new DatabaseSync(path, { timeout: 5000 });
+    try {
+      if (readOnly) {
+        const databaseVersion = this.db.prepare('PRAGMA user_version').get().user_version;
+        this.db.exec('PRAGMA query_only=ON;');
+        requireValue([3, 4].includes(databaseVersion), 'SCHEMA_VERSION', '观察台支持 schema v3 / v4；请先用当前 CLI 迁移旧项目');
+        this.schemaVersion = databaseVersion;
+        const saved = this.db.prepare("SELECT value FROM meta WHERE key='root'").get();
+        requireValue(saved?.value === this.root, 'PROJECT_MISMATCH', '运行数据库不属于此项目路径');
+        return;
+      }
+      this.db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;');
+      this.db.exec('PRAGMA foreign_keys=OFF;');
+      try {
+        this.tx(() => {
+        const version = this.db.prepare('PRAGMA user_version').get().user_version;
+        requireValue(version <= 4, 'SCHEMA_VERSION', '数据库版本较新，请使用匹配的工具');
+        if (version === 0) this.db.exec(`
+          CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+          CREATE TABLE broadcasts (
+            id TEXT PRIMARY KEY, sender TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL,
+            idempotency_key TEXT NOT NULL, fingerprint TEXT NOT NULL, created_at INTEGER NOT NULL,
+            UNIQUE(sender, idempotency_key)
+          );
+          CREATE TABLE endpoints (
+            agent TEXT PRIMARY KEY, owner TEXT NOT NULL UNIQUE, session_id TEXT NOT NULL,
+            session_name TEXT NOT NULL, heartbeat_at INTEGER NOT NULL, released INTEGER NOT NULL DEFAULT 0,
+            model TEXT
+          );
+          CREATE TABLE messages (
+            id TEXT PRIMARY KEY, sender TEXT NOT NULL, recipient TEXT NOT NULL,
+            kind TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL,
+            idempotency_key TEXT NOT NULL, fingerprint TEXT NOT NULL,
+            reply_to TEXT REFERENCES messages(id), outcome TEXT, broadcast_id TEXT REFERENCES broadcasts(id),
+            sender_session_id TEXT, recipient_session_id TEXT,
+            status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, available_at INTEGER NOT NULL,
+            lease_owner TEXT, lease_token TEXT, lease_until INTEGER, handling_deadline INTEGER,
+            acked_at INTEGER, last_error TEXT,
+            UNIQUE(sender, idempotency_key)
+          );
+          CREATE UNIQUE INDEX one_reply ON messages(reply_to) WHERE kind='reply';
+          CREATE INDEX inbox ON messages(recipient, status, available_at, created_at);
+          CREATE INDEX broadcast_messages ON messages(broadcast_id, recipient);
+          CREATE TABLE events (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, type TEXT NOT NULL,
+            message_id TEXT, actor TEXT, detail TEXT NOT NULL
+          );
+          PRAGMA user_version=2;
+        `);
+        if (version === 1) this.db.exec(`
+          ALTER TABLE endpoints ADD COLUMN model TEXT;
+          CREATE TABLE broadcasts (
+            id TEXT PRIMARY KEY, sender TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL,
+            idempotency_key TEXT NOT NULL, fingerprint TEXT NOT NULL, created_at INTEGER NOT NULL,
+            UNIQUE(sender, idempotency_key)
+          );
+          ALTER TABLE messages ADD COLUMN broadcast_id TEXT REFERENCES broadcasts(id);
+          ALTER TABLE messages ADD COLUMN sender_session_id TEXT;
+          ALTER TABLE messages ADD COLUMN recipient_session_id TEXT;
+          CREATE INDEX broadcast_messages ON messages(broadcast_id, recipient);
+          PRAGMA user_version=2;
+        `);
+        if (version < 3) this.migrateV2ToV3();
+        if (version < 4) migrateManaged(this.db);
+        this.schemaVersion = 4;
+        const saved = this.db.prepare("SELECT value FROM meta WHERE key='root'").get();
+        if (saved) requireValue(saved.value === this.root, 'PROJECT_MISMATCH', '运行数据库不属于此项目路径');
+        else this.db.prepare('INSERT INTO meta VALUES (?, ?)').run('root', this.root);
+        });
+      } finally { this.db.exec('PRAGMA foreign_keys=ON;'); }
+      requireValue(this.db.prepare('PRAGMA foreign_key_check').all().length === 0,
+        'SCHEMA_MIGRATION_FAILED', '迁移产生外键不一致');
+    } catch (error) { this.db.close(); throw error; }
+  }
+
+  migrateV2ToV3() {
+    const now = this.clock();
+    const oldEndpoints = this.db.prepare('SELECT * FROM endpoints').all();
+    const oldMessages = this.db.prepare('SELECT rowid AS legacy_cursor,* FROM messages ORDER BY rowid').all();
+    const oldBroadcasts = this.db.prepare('SELECT * FROM broadcasts ORDER BY rowid').all();
+    const endpointByProvider = new Map(oldEndpoints.map(endpoint => [endpoint.agent, endpoint]));
+    const references = new Map();
+    const remember = (providerName, sessionId, sessionName = null, endpoint = null, at = now) => {
+      const ownerEndpoint = endpoint ?? endpointByProvider.get(providerName) ?? null;
+      const actualSessionId = sessionId ?? ownerEndpoint?.session_id ?? `legacy:${providerName}`;
+      const key = `${providerName}\0${actualSessionId}`;
+      const current = references.get(key);
+      references.set(key, {
+        provider: providerName, sessionId: actualSessionId,
+        sessionName: sessionName ?? ownerEndpoint?.session_name ?? current?.sessionName ?? `历史 ${providerName} session`,
+        endpoint: ownerEndpoint?.session_id === actualSessionId ? ownerEndpoint : current?.endpoint ?? null,
+        createdAt: Math.min(current?.createdAt ?? at, at),
+      });
+      return references.get(key);
+    };
+    for (const endpoint of oldEndpoints) remember(endpoint.agent, endpoint.session_id, endpoint.session_name, endpoint, endpoint.heartbeat_at);
+    for (const row of oldMessages) {
+      remember(row.sender, row.sender_session_id, null, null, row.created_at);
+      remember(row.recipient, row.recipient_session_id, null, null, row.created_at);
+    }
+    for (const row of oldBroadcasts) {
+      const delivery = oldMessages.find(messageRow => messageRow.broadcast_id === row.id);
+      remember(row.sender, delivery?.sender_session_id, null, null, row.created_at);
+    }
+
+    const currentCodex = endpointByProvider.get('codex');
+    const latestCodex = [...oldMessages].reverse().find(row => row.sender === 'codex' || row.recipient === 'codex');
+    const legacyLeaderSessionId = latestCodex?.sender === 'codex'
+      ? latestCodex.sender_session_id : latestCodex?.recipient_session_id;
+    const leaderSessionId = currentCodex?.session_id ?? legacyLeaderSessionId ??
+      (latestCodex ? 'legacy:codex' : null);
+    this.db.exec(`
+      CREATE TABLE members (
+        id TEXT PRIMARY KEY, provider TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('leader','worker')),
+        session_id TEXT NOT NULL, session_name TEXT NOT NULL, owner TEXT UNIQUE,
+        heartbeat_at INTEGER NOT NULL, released INTEGER NOT NULL DEFAULT 1, model TEXT,
+        created_at INTEGER NOT NULL, UNIQUE(provider,session_id)
+      );
+      CREATE UNIQUE INDEX one_project_leader ON members(role) WHERE role='leader';
+      CREATE TABLE broadcasts_v3 (
+        id TEXT PRIMARY KEY, sender TEXT NOT NULL, sender_member_id TEXT NOT NULL REFERENCES members(id),
+        sender_role TEXT NOT NULL, sender_model TEXT, sender_session_id TEXT NOT NULL,
+        subject TEXT NOT NULL, body TEXT NOT NULL, idempotency_key TEXT NOT NULL,
+        fingerprint TEXT NOT NULL, created_at INTEGER NOT NULL,
+        UNIQUE(sender_member_id,idempotency_key)
+      );
+      CREATE TABLE messages_v3 (
+        id TEXT PRIMARY KEY,
+        sender TEXT NOT NULL, recipient TEXT NOT NULL,
+        sender_member_id TEXT NOT NULL REFERENCES members(id), recipient_member_id TEXT NOT NULL REFERENCES members(id),
+        sender_role TEXT NOT NULL, recipient_role TEXT NOT NULL, sender_model TEXT, recipient_model TEXT,
+        kind TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL, fingerprint TEXT NOT NULL,
+        reply_to TEXT REFERENCES messages_v3(id), parent_message_id TEXT REFERENCES messages_v3(id), task_id TEXT,
+        outcome TEXT, broadcast_id TEXT REFERENCES broadcasts_v3(id),
+        sender_session_id TEXT, recipient_session_id TEXT, read_at INTEGER,
+        status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, available_at INTEGER NOT NULL,
+        lease_owner TEXT, lease_token TEXT, lease_until INTEGER, handling_deadline INTEGER,
+        acked_at INTEGER, last_error TEXT,
+        UNIQUE(sender_member_id,idempotency_key)
+      );
+      CREATE UNIQUE INDEX one_reply_v3 ON messages_v3(reply_to) WHERE kind='reply';
+      CREATE INDEX inbox_member ON messages_v3(recipient_member_id,status,available_at,created_at);
+      CREATE INDEX task_messages ON messages_v3(task_id,created_at);
+      CREATE INDEX broadcast_messages_v3 ON messages_v3(broadcast_id,recipient_member_id);
+      ALTER TABLE events ADD COLUMN actor_member_id TEXT;
+    `);
+
+    const members = new Map();
+    const leaderKey = leaderSessionId === null ? null : `codex\0${leaderSessionId}`;
+    for (const [key, entry] of references) {
+      const row = {
+        id: memberIdFor(entry.provider, entry.sessionId), provider: entry.provider,
+        role: key === leaderKey ? 'leader' : 'worker', sessionId: entry.sessionId,
+        sessionName: entry.sessionName, owner: entry.endpoint?.owner ?? null,
+        heartbeatAt: entry.endpoint?.heartbeat_at ?? entry.createdAt,
+        released: entry.endpoint?.released ?? 1, model: entry.endpoint?.model ?? null,
+        createdAt: entry.createdAt,
+      };
+      this.db.prepare(`INSERT INTO members
+        (id,provider,role,session_id,session_name,owner,heartbeat_at,released,model,created_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?)`).run(row.id, row.provider, row.role, row.sessionId, row.sessionName,
+        row.owner, row.heartbeatAt, row.released, row.model, row.createdAt);
+      members.set(key, row);
+    }
+    const memberFor = (providerName, sessionId) => members.get(`${providerName}\0${sessionId ?? endpointByProvider.get(providerName)?.session_id ?? `legacy:${providerName}`}`);
+    const taskIds = new Map();
+    for (const row of oldMessages) {
+      const sender = memberFor(row.sender, row.sender_session_id);
+      const recipient = memberFor(row.recipient, row.recipient_session_id);
+      const taskId = row.kind === 'reply' ? (taskIds.get(row.reply_to) ?? row.reply_to)
+        : row.kind === 'request' ? `task_${digest({ sender: sender.id, key: row.idempotency_key }).slice(0, 32)}` : null;
+      if (row.kind === 'request') taskIds.set(row.id, taskId);
+      const parentMessageId = row.reply_to;
+      const broadcastId = row.broadcast_id;
+      this.db.prepare(`INSERT INTO messages_v3
+        (id,sender,recipient,sender_member_id,recipient_member_id,sender_role,recipient_role,sender_model,recipient_model,
+         kind,subject,body,idempotency_key,fingerprint,reply_to,parent_message_id,task_id,outcome,broadcast_id,
+         sender_session_id,recipient_session_id,read_at,status,attempts,created_at,expires_at,available_at,
+         lease_owner,lease_token,lease_until,handling_deadline,acked_at,last_error)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+        row.id, row.sender, row.recipient, sender.id, recipient.id, sender.role, recipient.role, null, null,
+        row.kind, row.subject, row.body, row.idempotency_key,
+        digest({ senderMemberId: sender.id, recipientMemberId: recipient.id, kind: row.kind,
+          subject: row.subject, body: row.body, key: row.idempotency_key, replyTo: row.reply_to,
+          parentMessageId, taskId, outcome: row.outcome, broadcastId }),
+        row.reply_to, parentMessageId, taskId, row.outcome, row.broadcast_id,
+        row.sender_session_id ?? sender.sessionId, row.recipient_session_id,
+        null, row.status, row.attempts, row.created_at, row.expires_at, row.available_at,
+        row.lease_owner, row.lease_token, row.lease_until, row.handling_deadline, row.acked_at, row.last_error,
+      );
+    }
+    for (const row of oldBroadcasts) {
+      const delivery = oldMessages.find(messageRow => messageRow.broadcast_id === row.id);
+      const sender = memberFor(row.sender, delivery?.sender_session_id);
+      this.db.prepare(`INSERT INTO broadcasts_v3
+        (id,sender,sender_member_id,sender_role,sender_model,sender_session_id,subject,body,idempotency_key,fingerprint,created_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(row.id, row.sender, sender.id, sender.role, null,
+        sender.sessionId, row.subject, row.body, row.idempotency_key,
+        digest({ senderMemberId: sender.id, subject: row.subject, body: row.body, key: row.idempotency_key }), row.created_at);
+    }
+    this.db.exec(`
+      DROP TABLE messages;
+      DROP TABLE broadcasts;
+      ALTER TABLE messages_v3 RENAME TO messages;
+      ALTER TABLE broadcasts_v3 RENAME TO broadcasts;
+      DROP TABLE endpoints;
+      PRAGMA user_version=3;
+    `);
+  }
+
+  close() { this.db.close(); }
+  tx(fn) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try { const result = fn(); this.db.exec('COMMIT'); return result; }
+    catch (error) { this.db.exec('ROLLBACK'); throw error; }
+  }
+  event(type, id, actor, detail = {}, actorMemberId = null) {
+    this.db.prepare('INSERT INTO events(at,type,message_id,actor,detail,actor_member_id) VALUES (?,?,?,?,?,?)')
+      .run(this.clock(), type, id, actor, JSON.stringify(detail), actorMemberId);
+  }
+  owner(token) {
+    string(token, 'owner');
+    const endpoint = this.db.prepare('SELECT * FROM members WHERE owner=? AND released=0').get(token);
+    requireValue(endpoint, 'OWNER_FENCED', '消费者已释放或被新会话替代，请重新连接');
+    this.db.prepare('UPDATE members SET heartbeat_at=? WHERE owner=?').run(this.clock(), token);
+    return endpoint;
+  }
+  connect({ agent: legacyAgent, provider: providerValue, role, sessionId, sessionName, model = null }) {
+    const providerName = provider(providerValue ?? legacyAgent);
+    string(sessionId, 'sessionId'); string(sessionName, 'sessionName');
+    if (model !== null) string(model, 'model', 160);
+    if (role !== undefined) requireValue(role === 'leader' || role === 'worker', 'INVALID_INPUT', 'role 必须为 leader 或 worker');
+    const memberId = memberIdFor(providerName, sessionId);
+    return this.tx(() => {
+      const now = this.clock();
+      const old = this.db.prepare('SELECT * FROM members WHERE id=?').get(memberId);
+      const resolvedRole = role ?? old?.role ?? (legacyAgent === 'codex' ? 'leader' : 'worker');
+      requireValue(!old || old.released || now - old.heartbeat_at >= this.policy.endpointTtlMs,
+        'ENDPOINT_BUSY', `${sessionName} 已有存活 session，禁止抢占；先由原消费者断开或等待心跳过期`);
+      requireValue(!old || old.role === resolvedRole, 'ROLE_CHANGE_REQUIRED', 'session 角色已登记；请使用 set-role 显式调整');
+      if (resolvedRole === 'leader') {
+        const leader = this.db.prepare("SELECT id FROM members WHERE role='leader'").get();
+        requireValue(!leader || leader.id === memberId, 'LEADER_EXISTS', '项目已有 leader；请先显式调整 leader 角色');
+      }
+      if (old) this.db.prepare("UPDATE messages SET lease_until=? WHERE lease_owner=? AND status='inflight'")
+        .run(now, old.owner);
+      const owner = randomUUID();
+      this.db.prepare(`INSERT INTO members
+        (id,provider,role,session_id,session_name,owner,heartbeat_at,released,model,created_at)
+        VALUES (?,?,?,?,?,?,?,0,?,?) ON CONFLICT(id) DO UPDATE SET owner=excluded.owner,
+        session_name=excluded.session_name,heartbeat_at=excluded.heartbeat_at,released=0,
+        model=excluded.model,role=excluded.role`)
+        .run(memberId, providerName, resolvedRole, sessionId, sessionName, owner, now, model, old?.created_at ?? now);
+      this.event('connected', null, providerName,
+        { memberId, role: resolvedRole, sessionId, sessionName, model, replaced: Boolean(old) }, memberId);
+      return { memberId, provider: providerName, role: resolvedRole, owner, sessionId, sessionName, model };
+    });
+  }
+  registerSession({ provider: providerValue, role, sessionId, sessionName, model = null }) {
+    const providerName = provider(providerValue);
+    requireValue(role === 'leader' || role === 'worker', 'INVALID_INPUT', 'role 必须为 leader 或 worker');
+    string(sessionId, 'sessionId'); string(sessionName, 'sessionName');
+    if (model !== null) string(model, 'model', 160);
+    const id = memberIdFor(providerName, sessionId);
+    return this.tx(() => {
+      const old = this.db.prepare('SELECT * FROM members WHERE id=?').get(id);
+      requireValue(!old || old.role === role, 'ROLE_CHANGE_REQUIRED', 'session 角色已登记；请使用 set-role 显式调整');
+      if (role === 'leader') {
+        const leader = this.db.prepare("SELECT id FROM members WHERE role='leader'").get();
+        requireValue(!leader || leader.id === id, 'LEADER_EXISTS', '项目已有 leader；请先显式调整 leader 角色');
+      }
+      const now = this.clock();
+      this.db.prepare(`INSERT INTO members
+        (id,provider,role,session_id,session_name,owner,heartbeat_at,released,model,created_at)
+        VALUES (?,?,?,?,?,NULL,?,1,?,?) ON CONFLICT(id) DO UPDATE SET session_name=excluded.session_name,
+        model=COALESCE(excluded.model,members.model)`)
+        .run(id, providerName, role, sessionId, sessionName, now, model, old?.created_at ?? now);
+      this.event('session_registered', null, providerName, { memberId: id, role, sessionId, sessionName }, id);
+      return { memberId: id, provider: providerName, role, sessionId, sessionName };
+    });
+  }
+  setModel(owner, model) {
+    string(model, 'model', 160);
+    return this.tx(() => {
+      const endpoint = this.owner(owner);
+      if (endpoint.model !== model) {
+        this.db.prepare('UPDATE members SET model=? WHERE owner=?').run(model, owner);
+        this.event('model_changed', null, endpoint.provider,
+          { memberId: endpoint.id, sessionId: endpoint.session_id, model }, endpoint.id);
+      }
+      return { memberId: endpoint.id, provider: endpoint.provider, role: endpoint.role, sessionId: endpoint.session_id, model };
+    });
+  }
+  heartbeat(owner) {
+    return this.tx(() => {
+      const endpoint = this.owner(owner);
+      return { memberId: endpoint.id, provider: endpoint.provider, role: endpoint.role, at: this.clock() };
+    });
+  }
+  setRole(memberId, role) {
+    string(memberId, 'session', 200);
+    requireValue(role === 'leader' || role === 'worker', 'INVALID_INPUT', 'role 必须为 leader 或 worker');
+    return this.tx(() => {
+      const matches = this.db.prepare('SELECT * FROM members WHERE id=? OR session_id=?').all(memberId, memberId);
+      requireValue(matches.length <= 1, 'AMBIGUOUS_SESSION', 'session ID 对应多个 provider，请使用 memberId');
+      const target = matches[0];
+      requireValue(target, 'SESSION_NOT_FOUND', '未找到该 session');
+      if (role === 'leader') {
+        const current = this.db.prepare("SELECT * FROM members WHERE role='leader'").get();
+        if (current && current.id !== target.id) {
+          this.db.prepare("UPDATE members SET role='worker' WHERE id=?").run(current.id);
+          this.event('role_changed', null, current.provider,
+            { memberId: current.id, role: 'worker' }, current.id);
+        }
+      }
+      this.db.prepare('UPDATE members SET role=? WHERE id=?').run(role, target.id);
+      this.event('role_changed', null, target.provider, { memberId: target.id, role }, target.id);
+      return { memberId: target.id, provider: target.provider, sessionId: target.session_id, role };
+    });
+  }
+  unregisterSession(memberId) {
+    string(memberId, 'memberId', 200);
+    return this.tx(() => {
+      const matches = this.db.prepare('SELECT * FROM members WHERE id=? OR session_id=?').all(memberId, memberId);
+      requireValue(matches.length <= 1, 'AMBIGUOUS_SESSION', 'session ID 对应多个 provider，请使用 memberId');
+      const target = matches[0];
+      requireValue(target, 'SESSION_NOT_FOUND', '未找到该 session');
+      requireValue(target.role !== 'leader', 'LEADER_CANNOT_UNREGISTER', '请先将 leader 角色交接给其他 session');
+      requireValue(target.released || this.clock() - target.heartbeat_at >= this.policy.endpointTtlMs,
+        'SESSION_ONLINE', 'session 仍在线，请先正常断开或等待心跳过期');
+      const history = this.db.prepare(`SELECT 1 FROM messages
+        WHERE sender_member_id=? OR recipient_member_id=?
+        UNION ALL SELECT 1 FROM broadcasts WHERE sender_member_id=? LIMIT 1`)
+        .get(target.id, target.id, target.id);
+      requireValue(!history, 'SESSION_HAS_HISTORY', '该 session 已有消息历史，不能注销以保留通信记录');
+      requireValue(!this.db.prepare('SELECT 1 FROM codex_managed WHERE member_id=?').get(target.id),
+        'MANAGED_RECEIVER', '先停用该会话的 Codex 托管');
+      this.db.prepare('DELETE FROM members WHERE id=?').run(target.id);
+      this.event('session_unregistered', null, target.provider, {
+        memberId: target.id, role: target.role, sessionId: target.session_id, sessionName: target.session_name,
+      });
+      return { unregistered: true, memberId: target.id, provider: target.provider, sessionId: target.session_id };
+    });
+  }
+  leader() {
+    return this.db.prepare("SELECT id,provider,role,session_id,session_name,model FROM members WHERE role='leader'").get() ?? null;
+  }
+  disconnect(owner) {
+    return this.tx(() => {
+      const endpoint = this.owner(owner);
+      this.db.prepare('UPDATE members SET released=1 WHERE owner=?').run(owner);
+      this.db.prepare("UPDATE messages SET lease_until=? WHERE lease_owner=? AND status='inflight'")
+        .run(this.clock(), owner);
+      this.event('disconnected', null, endpoint.provider, { memberId: endpoint.id }, endpoint.id);
+      return { disconnected: true };
+    });
+  }
+  resolveRecipient(input) {
+    const reference = input.toSession ?? input.to;
+    if (input.toRole !== undefined) {
+      requireValue(input.toRole === 'leader' || input.toRole === 'worker', 'INVALID_INPUT', 'toRole 必须为 leader 或 worker');
+      const rows = this.db.prepare('SELECT * FROM members WHERE role=? ORDER BY created_at,id').all(input.toRole);
+      requireValue(rows.length > 0, 'RECIPIENT_NOT_FOUND', `项目内没有 ${input.toRole} session`);
+      requireValue(rows.length === 1, 'AMBIGUOUS_RECIPIENT', `${input.toRole} 对应多个 session，请指定 toSession`);
+      return rows[0];
+    }
+    string(reference, 'toSession');
+    const byId = this.db.prepare('SELECT * FROM members WHERE id=?').get(reference);
+    if (byId) return byId;
+    const providerName = provider(reference);
+    const rows = this.db.prepare('SELECT * FROM members WHERE provider=? ORDER BY created_at,id').all(providerName);
+    requireValue(rows.length > 0, 'RECIPIENT_NOT_FOUND', `没有登记 provider=${providerName} 的 session`);
+    requireValue(rows.length === 1, 'AMBIGUOUS_RECIPIENT', `provider=${providerName} 对应多个 session，请指定 toSession`);
+    return rows[0];
+  }
+  validateEnvelope(sender, input) {
+    const target = this.resolveRecipient(input);
+    requireValue(sender.id !== target.id, 'INVALID_INPUT', '禁止自发自收');
+    requireValue(KINDS.includes(input.kind), 'INVALID_INPUT', 'kind 必须为 request、notice 或 reply');
+    const subject = string(input.subject, 'subject');
+    const body = string(input.body, 'body', this.policy.maxBodyBytes);
+    requireValue(Buffer.byteLength(body, 'utf8') <= this.policy.maxBodyBytes, 'BODY_TOO_LARGE', '消息超过字节上限');
+    const key = string(input.key, 'key');
+    if (input.kind === 'reply') {
+      string(input.replyTo, 'replyTo');
+      requireValue(OUTCOMES.includes(input.outcome), 'INVALID_INPUT', 'reply 需要 completed、blocked 或 failed 结果');
+    } else requireValue(!input.replyTo && !input.outcome, 'INVALID_INPUT', '仅 reply 可携带 replyTo/outcome');
+    let parent = null;
+    if (input.parentMessageId) {
+      parent = this.get(string(input.parentMessageId, 'parentMessageId'));
+      requireValue(parent, 'PARENT_NOT_FOUND', '未找到 parentMessageId 对应的消息');
+    }
+    const taskId = input.taskId !== undefined ? string(input.taskId, 'taskId', 200)
+      : parent?.task_id ?? (input.kind === 'request' ? `task_${digest({ sender: sender.id, key }).slice(0, 32)}` : null);
+    if (parent?.task_id && taskId) requireValue(parent.task_id === taskId,
+      'TASK_MISMATCH', '子消息 taskId 必须与父消息一致');
+    return {
+      sender: sender.provider, recipient: target.provider,
+      senderMemberId: sender.id, recipientMemberId: target.id,
+      senderRole: sender.role, recipientRole: target.role,
+      senderModel: sender.model, recipientModel: target.model,
+      senderSessionId: sender.session_id, recipientSessionId: target.session_id,
+      kind: input.kind, subject, body, key, taskId,
+      replyTo: input.replyTo ?? null, parentMessageId: input.parentMessageId ?? null,
+      outcome: input.outcome ?? null,
+    };
+  }
+  insert(envelope) {
+    const { sender, recipient, senderMemberId, recipientMemberId, senderRole, recipientRole,
+      senderModel, recipientModel, kind, subject, body, key, replyTo, parentMessageId, taskId,
+      outcome, broadcastId, senderSessionId, recipientSessionId } = envelope;
+    const fingerprint = digest({ senderMemberId, recipientMemberId, kind, subject, body, key,
+      replyTo, parentMessageId: parentMessageId ?? replyTo ?? null, taskId: taskId ?? null,
+      outcome, broadcastId: broadcastId ?? null });
+    const old = this.db.prepare('SELECT * FROM messages WHERE sender_member_id=? AND idempotency_key=?')
+      .get(senderMemberId, key);
+    if (old) {
+      requireValue(old.fingerprint === fingerprint, 'IDEMPOTENCY_CONFLICT', '同一幂等键的消息内容不同');
+      return { ...message(old), duplicate: true };
+    }
+    const pending = this.db.prepare("SELECT count(*) AS n FROM messages WHERE status IN ('pending','inflight')").get().n;
+    requireValue(pending < this.policy.maxPending, 'QUEUE_FULL', '待处理消息已达上限，请检查消费者');
+    const id = randomUUID();
+    const now = this.clock();
+    this.db.prepare(`INSERT INTO messages
+      (id,sender,recipient,sender_member_id,recipient_member_id,sender_role,recipient_role,sender_model,recipient_model,
+       kind,subject,body,idempotency_key,fingerprint,reply_to,parent_message_id,task_id,outcome,broadcast_id,
+       sender_session_id,recipient_session_id,created_at,expires_at,available_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, sender, recipient, senderMemberId,
+      recipientMemberId, senderRole, recipientRole, senderModel, recipientModel, kind, subject, body, key, fingerprint,
+      replyTo, parentMessageId ?? replyTo ?? null, taskId, outcome, broadcastId ?? null,
+      senderSessionId ?? null, recipientSessionId ?? null,
+      now, now + this.policy.messageTtlMs, now);
+    this.event('queued', id, sender, { recipient, recipientMemberId, kind, replyTo, taskId, broadcastId: broadcastId ?? null }, senderMemberId);
+    return this.get(id);
+  }
+  send(owner, input) {
+    return this.tx(() => {
+      const endpoint = this.owner(owner);
+      requireValue(input.kind !== 'reply', 'INVALID_INPUT', '关联回复请使用 reply，确保回复和确认原请求原子完成');
+      requireValue(typeof input.key !== 'string' || !input.key.startsWith('reply:'),
+        'RESERVED_KEY', 'reply: 前缀保留给关联回复');
+      return this.insert(this.validateEnvelope(endpoint, input));
+    });
+  }
+  broadcast(owner, { key, subject, body }) {
+    return this.tx(() => {
+      const endpoint = this.owner(owner);
+      string(key, 'key'); string(subject, 'subject'); string(body, 'body', this.policy.maxBodyBytes);
+      requireValue(Buffer.byteLength(body, 'utf8') <= this.policy.maxBodyBytes, 'BODY_TOO_LARGE', '消息超过字节上限');
+      requireValue(!key.startsWith('reply:'), 'RESERVED_KEY', 'reply: 前缀保留给关联回复');
+      const fingerprint = digest({ senderMemberId: endpoint.id, subject, body, key });
+      const old = this.db.prepare('SELECT * FROM broadcasts WHERE sender_member_id=? AND idempotency_key=?')
+        .get(endpoint.id, key);
+      if (old) {
+        requireValue(old.fingerprint === fingerprint, 'IDEMPOTENCY_CONFLICT', '同一幂等键的公告内容不同');
+        return this.getBroadcast(old.id);
+      }
+      const id = randomUUID();
+      const now = this.clock();
+      this.db.prepare(`INSERT INTO broadcasts
+        (id,sender,sender_member_id,sender_role,sender_model,sender_session_id,subject,body,idempotency_key,fingerprint,created_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(id, endpoint.provider, endpoint.id, endpoint.role, endpoint.model,
+        endpoint.session_id, subject, body, key, fingerprint, now);
+      const recipients = this.db.prepare('SELECT * FROM members WHERE id<>? ORDER BY created_at,id').all(endpoint.id);
+      for (const recipient of recipients) {
+        const envelope = this.validateEnvelope(endpoint, {
+          toSession: recipient.id, kind: 'notice', key: `broadcast:${id}:${recipient.id}`, subject, body,
+        });
+        this.insert({ ...envelope, broadcastId: id });
+      }
+      this.event('broadcasted', id, endpoint.provider, { recipients: recipients.map(item => item.id) }, endpoint.id);
+      return this.getBroadcast(id);
+    });
+  }
+  retry(row, reason) {
+    const dead = row.attempts >= this.policy.maxAttempts || row.expires_at <= this.clock();
+    const available = this.clock() + Math.min(60000, this.policy.retryBaseMs * 2 ** Math.max(0, row.attempts - 1));
+    this.db.prepare(`UPDATE messages SET status=?, available_at=?, lease_token=NULL, lease_owner=NULL,
+      lease_until=NULL, handling_deadline=NULL, last_error=? WHERE id=?`)
+      .run(dead ? 'dead' : 'pending', available, reason, row.id);
+    this.event(dead ? 'dead' : 'retry', row.id, row.recipient, { reason, attempts: row.attempts });
+  }
+  settle() {
+    const now = this.clock();
+    const expired = this.db.prepare(`SELECT * FROM messages WHERE
+      ((status IN ('pending','inflight') AND expires_at<=?) OR (status='inflight' AND lease_until<=?))
+      AND NOT EXISTS(SELECT 1 FROM codex_runs WHERE message_id=messages.id AND finished_at IS NULL)`).all(now, now);
+    for (const row of expired) this.retry(row, row.expires_at <= now ? 'MESSAGE_EXPIRED' : 'LEASE_EXPIRED');
+  }
+  receive(owner) {
+    return this.tx(() => {
+      const endpoint = this.owner(owner);
+      requireValue(!this.db.prepare('SELECT 1 FROM codex_managed WHERE member_id=?').get(endpoint.id),
+        'MANAGED_RECEIVER', '此会话由 Codex Supervisor 领取，禁止手动消费');
+      this.settle();
+      const active = this.db.prepare("SELECT id FROM messages WHERE recipient_member_id=? AND status='inflight'").get(endpoint.id);
+      if (active) return null;
+      const row = this.db.prepare(`SELECT * FROM messages WHERE recipient_member_id=? AND status='pending' AND available_at<=?
+        ORDER BY created_at,rowid LIMIT 1`).get(endpoint.id, this.clock());
+      if (!row) return null;
+      const now = this.clock();
+      this.db.prepare(`UPDATE messages SET status='inflight',attempts=attempts+1,lease_owner=?,lease_token=?,
+        lease_until=?,handling_deadline=?,recipient_session_id=? WHERE id=?`).run(owner, randomUUID(),
+        Math.min(now + this.policy.leaseMs, now + this.policy.maxHandlingMs, row.expires_at),
+        Math.min(now + this.policy.maxHandlingMs, row.expires_at), endpoint.session_id, row.id);
+      this.event('claimed', row.id, endpoint.provider,
+        { attempt: row.attempts + 1, memberId: endpoint.id, sessionId: endpoint.session_id, sessionName: endpoint.session_name }, endpoint.id);
+      return this.get(row.id);
+    });
+  }
+  recover(owner, id = null) {
+    if (id !== null) string(id, 'id');
+    return this.tx(() => {
+      const endpoint = this.owner(owner);
+      requireValue(!this.db.prepare('SELECT 1 FROM codex_managed WHERE member_id=?').get(endpoint.id),
+        'MANAGED_RECEIVER', '此会话由 Codex Supervisor 领取，禁止手动消费');
+      this.settle();
+      const row = this.db.prepare("SELECT * FROM messages WHERE recipient_member_id=? AND status='inflight'").get(endpoint.id);
+      if (!row || row.lease_owner !== owner || (id !== null && row.id !== id)) return null;
+      this.claim(endpoint, owner, row.id, row.lease_token);
+      return message(row);
+    });
+  }
+  async wait(owner, { timeoutMs = 30000, pollMs = 1000 } = {}) {
+    requireValue(Number.isInteger(timeoutMs) && timeoutMs >= 0 && timeoutMs <= 300000,
+      'INVALID_INPUT', 'timeoutMs 必须为 0..300000');
+    requireValue(Number.isInteger(pollMs) && pollMs >= 100 && pollMs <= 5000,
+      'INVALID_INPUT', 'pollMs 必须为 100..5000');
+    const deadline = Date.now() + timeoutMs;
+    while (true) {
+      const item = this.receive(owner);
+      if (item) return item;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return null;
+      await delay(Math.min(pollMs, remaining));
+    }
+  }
+  claim(endpoint, owner, id, token) {
+    string(id, 'id'); string(token, 'leaseToken');
+    const row = this.db.prepare('SELECT * FROM messages WHERE id=?').get(id);
+    requireValue(row && row.status === 'inflight' && row.recipient_member_id === endpoint.id &&
+      row.lease_owner === owner && row.lease_token === token && row.lease_until > this.clock() &&
+      row.handling_deadline > this.clock() && row.expires_at > this.clock(),
+    'LEASE_FENCED', '消息租约已失效，不能确认或回复；请重新领取');
+    return row;
+  }
+  renew(owner, id, token) {
+    return this.tx(() => {
+      const row = this.claim(this.owner(owner), owner, id, token);
+      const until = Math.min(this.clock() + this.policy.leaseMs, row.handling_deadline);
+      this.db.prepare('UPDATE messages SET lease_until=? WHERE id=?').run(until, id);
+      return { id, leaseUntil: until };
+    });
+  }
+  ack(owner, id, token) {
+    return this.tx(() => {
+      const endpoint = this.owner(owner);
+      const old = this.get(id);
+      if (old?.status === 'acked' && old.lease_owner === owner && old.lease_token === token) {
+        requireValue(old.kind !== 'request', 'REPLY_REQUIRED', '请求必须通过关联回复完成');
+        return old;
+      }
+      const row = this.claim(endpoint, owner, id, token);
+      requireValue(row.kind !== 'request', 'REPLY_REQUIRED', '请求必须通过关联回复完成');
+      this.markAcked(row);
+      return this.get(id);
+    });
+  }
+  markRead(owner, id, token) {
+    return this.tx(() => {
+      const endpoint = this.owner(owner);
+      const row = this.claim(endpoint, owner, id, token);
+      if (row.read_at === null) {
+        const at = this.clock();
+        this.db.prepare('UPDATE messages SET read_at=? WHERE id=?').run(at, id);
+        this.event('read', id, endpoint.provider, { memberId: endpoint.id }, endpoint.id);
+      }
+      return this.get(id);
+    });
+  }
+  markAcked(row) {
+    const at = this.clock();
+    this.db.prepare("UPDATE messages SET status='acked',acked_at=? WHERE id=?").run(at, row.id);
+    this.event('acked', row.id, row.recipient, { recipientMemberId: row.recipient_member_id }, row.recipient_member_id);
+  }
+  reply(owner, id, token, { body, outcome }) {
+    return this.tx(() => {
+      const endpoint = this.owner(owner);
+      const original = this.get(id);
+      requireValue(original?.kind === 'request', 'INVALID_INPUT', '仅 request 可产生关联回复，reply 不再触发回声');
+      const envelope = this.validateEnvelope(endpoint, {
+        toSession: original.sender_member_id, kind: 'reply', subject: original.subject, body,
+        key: `reply:${id}`, replyTo: id, outcome, taskId: original.task_id, parentMessageId: id,
+      });
+      if (original.status === 'acked' && original.lease_owner === owner && original.lease_token === token) {
+        const existing = this.db.prepare("SELECT id FROM messages WHERE kind='reply' AND reply_to=?").get(id);
+        requireValue(existing, 'REPLY_MISSING', '请求已确认但没有关联回复，不能使用旧租约创建结果');
+        return this.insert(envelope);
+      }
+      const row = this.claim(endpoint, owner, id, token);
+      this.markAcked(row);
+      return this.insert(envelope);
+    });
+  }
+  nack(owner, id, token, reason) {
+    string(reason, 'reason', 1000);
+    return this.tx(() => {
+      const row = this.claim(this.owner(owner), owner, id, token);
+      this.retry(row, reason);
+      return this.get(id);
+    });
+  }
+  get(id) { string(id, 'id'); return message(this.db.prepare('SELECT * FROM messages WHERE id=?').get(id)); }
+  messages(limit = 100, before = null) {
+    requireValue(Number.isInteger(limit) && limit > 0 && limit <= 100, 'INVALID_INPUT', 'limit 为 1..100');
+    if (before !== null) requireValue(Number.isSafeInteger(before) && before > 0, 'INVALID_INPUT', 'before 必须为正整数');
+    const rows = before === null
+      ? this.db.prepare('SELECT rowid AS cursor,* FROM messages ORDER BY rowid DESC LIMIT ?').all(limit)
+      : this.db.prepare('SELECT rowid AS cursor,* FROM messages WHERE rowid<? ORDER BY rowid DESC LIMIT ?').all(before, limit);
+    return rows.map(message);
+  }
+  getBroadcast(id) {
+    string(id, 'id');
+    const row = this.db.prepare('SELECT * FROM broadcasts WHERE id=?').get(id);
+    if (!row) return null;
+    const { fingerprint, ...record } = row;
+    record.deliveries = this.db.prepare('SELECT * FROM messages WHERE broadcast_id=? ORDER BY recipient_member_id')
+      .all(id).map(message);
+    return record;
+  }
+  broadcasts(limit = 100) {
+    requireValue(Number.isInteger(limit) && limit > 0 && limit <= 100, 'INVALID_INPUT', 'limit 为 1..100');
+    return this.db.prepare('SELECT id FROM broadcasts ORDER BY created_at DESC,rowid DESC LIMIT ?')
+      .all(limit).map(row => this.getBroadcast(row.id));
+  }
+  inbox(session, limit = 20) {
+    requireValue(Number.isInteger(limit) && limit > 0 && limit <= 100, 'INVALID_INPUT', 'limit 为 1..100');
+    const target = this.resolveRecipient({ toSession: session });
+    return this.db.prepare('SELECT * FROM messages WHERE recipient_member_id=? ORDER BY created_at DESC,rowid DESC LIMIT ?')
+      .all(target.id, limit).map(message);
+  }
+  status() {
+    const members = this.db.prepare(`SELECT id,provider,role,session_id,session_name,heartbeat_at,released,model,created_at
+      FROM members ORDER BY role,created_at,id`).all()
+      .map(row => ({ ...row, online: !row.released && this.clock() - row.heartbeat_at < this.policy.endpointTtlMs }));
+    return {
+      schemaVersion: this.schemaVersion, root: this.root, leader: members.find(member => member.role === 'leader') ?? null,
+      members,
+      queue: this.db.prepare(`SELECT recipient_member_id,recipient,recipient_role,status,count(*) AS count
+        FROM messages GROUP BY recipient_member_id,status ORDER BY recipient_member_id,status`).all(),
+    };
+  }
+  events(limit = 50) {
+    requireValue(Number.isInteger(limit) && limit > 0 && limit <= 1000, 'INVALID_INPUT', 'limit 为 1..1000');
+    return this.db.prepare('SELECT * FROM events ORDER BY seq DESC LIMIT ?').all(limit)
+      .map(row => ({ ...row, detail: JSON.parse(row.detail) }));
+  }
+}

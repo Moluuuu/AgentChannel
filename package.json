@@ -1,0 +1,36 @@
+{
+  "name": "agent-channel",
+  "version": "0.1.0",
+  "description": "A local, durable collaboration channel for Pi, Codex, and other agent harnesses",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24.0.0" },
+  "bin": { "agent-channel": "./cli.mjs" },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "test:codex-host": "node --test test/codex-host.test.mjs"
+  },
+  "keywords": ["agent-channel", "pi-package", "codex", "agents", "messaging"],
+  "pi": {
+    "extensions": ["./.pi/extensions/agent-channel.ts"],
+    "skills": ["./skills"]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "files": [
+    ".pi/extensions/agent-channel.ts",
+    "*.mjs",
+    "config.json",
+    "public/",
+    "skills/",
+    "test/",
+    "README.md",
+    "CONTRIBUTING.md",
+    "SECURITY.md",
+    "CHANGELOG.md",
+    "AGENTS.md",
+    "docs/"
+  ]
+}
