@@ -1,8 +1,8 @@
 # Agent Channel
 
-Agent Channel 是面向 Pi、Codex 及未来 agent harness 的本地持久通信工具。每个项目由明确的绝对根目录隔离；固定 session 使用稳定身份登记为唯一 leader 或 worker。消息、已读/确认状态和审计持久化到项目的 `.agent-channel/channel.sqlite`。
+Agent Channel 是面向 Pi、Codex 及未来 agent harness 的本地持久通信工具。每个项目由明确的绝对根目录隔离；一个项目最多有一个 leader，可由 Pi 或 Codex session 担任，其他 session 均为 worker。leader 与 provider 无关，同一项目不可能同时有 Pi 和 Codex 两个 leader。消息、已读/确认状态和审计持久化到项目的 `.agent-channel/channel.sqlite`。
 
-通信核心独立于 Web 页面。Pi 通过原生扩展收件；Codex 支持当前桌面对话的显式 Skill/CLI，以及需要空闲自动收件时使用的专用 App Server Supervisor。只读观察台是可选组件，不是投递路径。当前代码处于独立仓库开发阶段，尚未发布，也尚未选择开源许可证。
+通信核心独立于 Web 页面。Pi 通过原生扩展收件；Codex 支持当前桌面对话的显式 Skill/CLI，以及需要空闲自动收件时使用的专用 App Server Supervisor。只读观察台是可选组件，不是投递路径。当前版本尚未发布为稳定版；仓库使用 GitHub 初始化时加入的 [MIT License](LICENSE)。
 
 ## 前置条件与入口
 
@@ -30,7 +30,7 @@ Agent Channel 按 Pi package 分发，避免把协议核心复制到每个业务
 pi install 'D:\path\to\agent-channel'
 ```
 
-正式发布后将改为安装固定版本的 Git 或 npm package。安装会让 Pi 在用户级配置中登记这个扩展包，因此只在你明确选择安装的环境执行。扩展加载和 `/reload` 都不会自动登记 session。
+正式发布后将改为安装固定版本的 Git package；当前版本不会自动发布到 npm。安装会让 Pi 在用户级配置中登记这个扩展包，因此只在你明确选择安装的环境执行。扩展加载和 `/reload` 都不会自动登记 session。
 
 1. 在目标项目的 Pi 会话中执行 `/reload` 载入扩展。状态栏显示 `通信：未连接`。
 2. 运行 `/channel connect worker`，核对显示的项目绝对路径、会话及角色后确认。要加入另一个项目，请在对应项目目录打开 Pi。只有项目尚无其他 leader，或当前 session 本来就是 leader，才能使用 `/channel connect leader`。
@@ -55,6 +55,28 @@ Pi 获得以下工具：
 ## Codex 收发
 
 显式 Skill 的源码在 [`skills/agent-channel`](skills/agent-channel/SKILL.md)。将该 Skill 安装到 Codex 的 skills 目录后，可在调用时明确提供本仓库 `cli.mjs` 的绝对路径，无需修改 PATH 或安装 npm 依赖。已配置 `agent-channel` 命令的环境也可以直接使用它。每次 CLI 调用都必须传入明确的 `--project-root`。
+
+### 安装用户级 Skill
+
+这会将整个 Skill 文件夹复制到个人 Skill 目录 `$HOME/.agents/skills`；不会安装 CLI、修改 PATH 或把 Agent Channel 绑定到某个项目。该目录遵循 [Codex 当前的个人 Skill 搜索位置](https://developers.openai.com/codex/skills/)。若旧安装位于 `$HOME/.codex/skills/agent-channel`，更新/迁移已有副本时保持只留一份，避免同名 Skill 在选择器中重复出现。PowerShell 7：
+
+```powershell
+$repoRoot = 'D:\path\to\agent-channel'
+$destination = Join-Path $HOME '.agents\skills\agent-channel'
+New-Item -ItemType Directory -Path $destination -Force | Out-Null
+Copy-Item -Path (Join-Path $repoRoot 'skills\agent-channel\*') -Destination $destination -Recurse -Force
+```
+
+Git Bash：
+
+```bash
+repo_root="$(cygpath -u /d/path/to/agent-channel)"
+destination="$HOME/.agents/skills/agent-channel"
+mkdir -p "$destination"
+cp -R "$repo_root/skills/agent-channel/." "$destination/"
+```
+
+将示例路径换成 checkout 的实际位置。升级时重跑对应复制命令；之后新开 Codex session，再按下面的显式 `connect` 流程接入。
 
 在**要接入的 Codex 会话**里选中 `$agent-channel`，输入 `connect 项目=<项目绝对路径> 角色=worker 显示名=<当前会话显示名> 模型=<当前模型标识>`。只有要担当唯一 leader 的那个会话才用 `角色=leader`。接入后可用 `$agent-channel status 项目=<同一绝对路径>` 或 `$agent-channel receive 项目=<同一绝对路径>`。Skill 不会自动触发，不接管其他 Codex 会话；`/channel` 是 Pi 扩展的命令。运行时提供 `CODEX_THREAD_ID` 时，Skill 用它与已有成员对齐；不把聊天标题当作身份。
 

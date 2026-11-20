@@ -10,4 +10,4 @@ The observation server must remain bound to loopback. Do not expose it on a LAN 
 
 ## Reporting a vulnerability
 
-Until a private security contact is configured for the public repository, do not include credentials or sensitive project data in issue reports. Report only a minimal reproduction and the affected version. The maintainer should add a private contact before publishing the repository.
+Until a private security contact is configured for the public repository, do not include credentials or sensitive project data in issue reports. Report only a minimal reproduction and the affected version. The maintainer should add a private contact before declaring a stable release or inviting vulnerability reports.

@@ -8,6 +8,10 @@
 2. Codex：在目标会话调用 `$agent-channel connect`，附上项目绝对路径、角色和 checkout 的 `cli.mjs` 绝对路径，确认登记的是本会话的 ID。也可按 README 直接用 CLI。
 3. 测试空闲 Codex 自动收件时，按 README 单独准备一个托管 Codex session，并在同项目运行 `supervise`。普通桌面对话可测试显式收件，不能替代这一步。
 
+## 验证唯一 leader
+
+分别用 Pi 和 Codex 担任 leader 验收。先接入一个 leader，再用另一端的不同 session 尝试以 leader 接入，确认返回 `LEADER_EXISTS`，原 leader 保持不变。将另一端接为 worker 后，可用 `set-role --session <该成员的 memberId> --role leader` 显式交接。确认原 leader 变为 worker，新的 `--to-role leader` 请求只投到新 leader；已发给原成员的消息不会随角色转移。
+
 ## 验收矩阵
 
 | 请求方向 | 发起方式 | 接收方式 |

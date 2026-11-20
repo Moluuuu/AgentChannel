@@ -444,6 +444,33 @@ test('8 个真实 Node 进程竞争领取，同一消息仅被一个进程领取
   assert.equal(results.map(r => JSON.parse(r.stdout)).filter(Boolean).length, 1);
 });
 
+test('Pi 与 Codex 跨进程竞争同一 leader 槽位，显式交接后按新角色路由', { timeout: 15000 }, async t => {
+  const f = fixture(t);
+  const script = `import {Channel} from ${JSON.stringify(moduleUrl)};
+    const c = new Channel(process.argv[1], {clock: () => 1000000});
+    const provider = process.argv[2];
+    try {
+      const { memberId, owner } = c.connect({provider, role: 'leader', sessionId: provider, sessionName: provider});
+      console.log(JSON.stringify({provider, memberId, owner}));
+    } catch (error) {
+      if (error.code !== 'LEADER_EXISTS') throw error;
+      console.log(JSON.stringify({provider, error: error.code}));
+    } finally { c.close(); }`;
+  const contenders = await Promise.all(['pi', 'codex'].map(provider => run(process.execPath,
+    ['--input-type=module', '-e', script, f.root, provider]).then(result => JSON.parse(result.stdout))));
+  const leader = contenders.find(result => result.owner);
+  const rejected = contenders.find(result => result.error === 'LEADER_EXISTS');
+  assert.ok(leader && rejected);
+  assert.deepEqual(f.channel.status().members.map(member => [member.id, member.role]), [[leader.memberId, 'leader']]);
+
+  const { provider } = rejected;
+  const successor = f.channel.connect({ provider, role: 'worker', sessionId: provider, sessionName: provider });
+  f.channel.setRole(successor.memberId, 'leader');
+  const message = f.channel.send(leader.owner, { toRole: 'leader', kind: 'request', key: 'handover',
+    subject: 'Leader 交接', body: '交接后交付给新 leader' });
+  assert.equal(f.channel.receive(successor.owner)?.id, message.id);
+});
+
 test('真实进程异常退出：已提交领取恢复重投，未提交写入回滚', { timeout: 15000 }, async t => {
   const f = fixture(t, {}, true);
   const codex = f.connect(), pi = f.connect('pi');

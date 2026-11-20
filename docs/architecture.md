@@ -11,7 +11,7 @@ The first release targets four combinations: Codex to Pi, Codex to Codex, Pi to 
 - A project is the canonical absolute path returned by filesystem realpath resolution.
 - Each project has an independent `.agent-channel/channel.sqlite` database. Different roots do not share queues.
 - Every session is identified by the provider and its stable harness session ID. Display names and model names are descriptive metadata, not routing keys.
-- A project has at most one `leader`; other registered sessions are `worker`s. Roles are independent of provider.
+- A project has at most one `leader` at any time; every other registered session is a `worker`. There may temporarily be no leader during initial setup or handover, and leader-directed sends fail explicitly until one is assigned. The unique leader may be a Pi or Codex session; provider does not grant or imply the role. A project can never have separate Pi and Codex leaders. Either provider can lead sessions from either provider, so all four routing combinations use the same project queue.
 - Cross-project messaging is not implicit. A future bridge must be an explicit, auditable feature.
 
 ## Core delivery model
