@@ -1,16 +1,120 @@
-import { realpathSync } from 'node:fs';
-import { Channel, ChannelError } from './channel.mjs';
+import { randomUUID } from 'node:crypto';
+import { existsSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { basename, isAbsolute, join } from 'node:path';
+import { stripVTControlCharacters } from 'node:util';
+import { Channel, ChannelError, ownerFingerprint } from './channel.mjs';
+import { createPiIndicator } from './pi-indicator.mjs';
+
+function tokenizeConnectArgs(input) {
+  const tokens = [];
+  let token = '', quoted = false, started = false;
+  for (const character of input) {
+    if (character === '"') {
+      quoted = !quoted;
+      started = true;
+    } else if (/\s/.test(character) && !quoted) {
+      if (started) tokens.push(token);
+      token = '';
+      started = false;
+    } else {
+      token += character;
+      started = true;
+    }
+  }
+  if (quoted) throw new ChannelError('INVALID_INPUT', '项目路径的双引号未闭合');
+  if (started) tokens.push(token);
+  return tokens;
+}
+
+function parseConnectArgs(input) {
+  const tokens = tokenizeConnectArgs(input.trim());
+  let role = 'worker', projectPath, index = 0;
+  if (tokens[0] && !tokens[0].startsWith('--')) {
+    role = tokens[0];
+    index++;
+    if (!['worker', 'leader'].includes(role))
+      throw new ChannelError('INVALID_INPUT', '用法：/channel connect [worker|leader] [--project <绝对路径>]');
+  }
+  while (index < tokens.length) {
+    const option = tokens[index++];
+    if (option !== '--project' || projectPath !== undefined || !tokens[index])
+      throw new ChannelError('INVALID_INPUT', '用法：/channel connect [worker|leader] [--project <绝对路径>]');
+    projectPath = tokens[index++];
+  }
+  return { role, projectPath };
+}
+
+function canonicalDirectory(input, label) {
+  if (!isAbsolute(input)) throw new ChannelError('INVALID_INPUT', `${label}必须是绝对路径`);
+  let root;
+  try { root = realpathSync(input); }
+  catch { throw new ChannelError('PROJECT_ROOT_NOT_FOUND', `${label}不存在或无法访问：${input}`); }
+  if (!statSync(root).isDirectory())
+    throw new ChannelError('PROJECT_ROOT_NOT_DIRECTORY', `${label}不是目录：${input}`);
+  return root;
+}
+
+const bindingFile = context => {
+  const sessionFile = context.sessionManager.getSessionFile?.();
+  return sessionFile ? `${sessionFile}.agent-channel.json` : null;
+};
+
+function readBinding(context) {
+  const path = bindingFile(context);
+  if (!path) return null;
+  let binding;
+  try { binding = JSON.parse(readFileSync(path, 'utf8')); }
+  catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw new ChannelError('PI_BINDING_INVALID', '无法读取 Agent Channel 绑定；可重新执行 /channel connect');
+  }
+  if (binding?.sessionId !== context.sessionManager.getSessionId()) return null;
+  if (!['worker', 'leader'].includes(binding.role) || !['cwd', 'explicit'].includes(binding.rootSource) ||
+      ![binding.root, binding.rootInput, binding.workspaceCwd].every(path => typeof path === 'string' && isAbsolute(path)))
+    throw new ChannelError('PI_BINDING_INVALID', 'Agent Channel 绑定格式无效；可重新执行 /channel connect');
+  return binding;
+}
+
+function saveBinding(context, binding) {
+  const path = bindingFile(context);
+  if (!path) return;
+  const temporary = `${path}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(temporary, JSON.stringify(binding), { flag: 'wx', mode: 0o600 });
+    renameSync(temporary, path);
+  } catch {
+    throw new ChannelError('PI_BINDING_WRITE_FAILED', '无法保存 Agent Channel 绑定；请检查 Pi 会话目录写权限');
+  } finally { rmSync(temporary, { force: true }); }
+}
 
 export function installPiAdapter(pi, Type, {
   open = root => new Channel(root),
   setTimer = setInterval,
   clearTimer = clearInterval,
+  visibleWidth,
 } = {}) {
+  const indicator = createPiIndicator(visibleWidth);
   const modelName = model => model?.provider && model?.id ? `${model.provider}/${model.id}` : null;
-  let channel, owner, current, timer, ctx, projectRoot, role, stopped = true, lastError;
+  let channel, owner, current, timer, ctx, pending, projectRoot, projectRootInput, projectRootSource,
+    connectedCwd, role, stopped = true, lastError;
   const result = value => ({ content: [{ type: 'text', text: JSON.stringify(value, null, 2) }], details: value });
   const notify = (text, level = 'info', ui = ctx?.ui) => ui?.notify(text, level);
-  const setStatus = text => ctx?.ui?.setStatus('agent-channel', text);
+  const setIndicator = (state, detail) => {
+    const projectName = projectRoot && stripVTControlCharacters(basename(projectRoot))
+      .replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, '').trim();
+    const presentation = {
+      unconnected: { fg: 'dim' },
+      disconnected: { fg: 'dim', text: 'dis' },
+      connected: { fg: 'accent', bold: true, detail: projectName },
+      processing: { fg: 'accent', bold: true, text: detail },
+      reconnecting: { fg: 'warning', text: 'wait!' },
+      waiting: { fg: 'warning', text: 'wait' },
+      dead: { fg: 'error', bold: true, text: 'err' },
+      'lease-expired': { fg: 'warning', text: 're' },
+      'connect-error': { fg: 'error' },
+    }[state];
+    if (presentation && ctx?.ui) indicator.set(ctx.ui, presentation);
+  };
   const errorDetails = error => ({ code: error.code ?? 'ADAPTER_ERROR', message: error.message });
   const report = (error, ui = ctx?.ui) => {
     lastError = errorDetails(error);
@@ -18,19 +122,25 @@ export function installPiAdapter(pi, Type, {
     pi.appendEntry('agent-channel-error', lastError);
   };
   const requireConnected = () => {
+    if (pending) throw new ChannelError('RECONNECTING', '正在等待旧 Pi 端点释放，Agent Channel 会自动接回');
     if (stopped || !owner) throw new ChannelError('NOT_CONNECTED', '当前 Pi session 尚未接入；运行 /channel connect');
+  };
+  const releaseOnExit = () => {
+    try { if (owner) channel.disconnect(owner); }
+    catch {} // Abrupt termination or an unavailable database is recovered on resume.
   };
   const stop = ({ release = true, clearStatus = true } = {}) => {
     stopped = true;
     if (timer) clearTimer(timer);
-    timer = undefined;
+    pending = timer = undefined;
+    process.removeListener('exit', releaseOnExit);
     if (channel) {
       try { if (release && owner) channel.disconnect(owner); }
       catch (error) { report(error); }
       finally { channel.close(); }
     }
-    channel = owner = current = projectRoot = role = undefined;
-    if (clearStatus) ctx?.ui?.setStatus('agent-channel', undefined);
+    channel = owner = current = projectRoot = projectRootInput = projectRootSource = connectedCwd = role = undefined;
+    if (clearStatus) indicator.clear();
   };
   const status = () => {
     let workspace = null;
@@ -38,35 +148,62 @@ export function installPiAdapter(pi, Type, {
     catch {}
     const connected = Boolean(owner) && !stopped;
     return {
-      state: connected ? 'connected' : lastError ? 'error' : 'disconnected',
+      state: connected ? 'connected' : pending ? 'reconnecting' : lastError ? 'error' : 'disconnected',
       connected,
       provider: 'pi',
-      role: role ?? null,
+      role: role ?? pending?.role ?? null,
       sessionId: ctx?.sessionManager.getSessionId() ?? null,
       sessionName: ctx?.sessionManager.getSessionName() ?? null,
       model: modelName(ctx?.model),
-      projectRoot: projectRoot ?? null,
+      projectRoot: projectRoot ?? pending?.root ?? null,
+      projectRootSource: projectRootSource ?? pending?.rootSource ?? null,
       workspace,
+      workspaceCwd: workspace,
+      connectedCwd: connectedCwd ?? null,
       trusted: ctx ? ctx.isProjectTrusted() : false,
       currentMessageId: current?.id ?? null,
       lastError: lastError ?? null,
-      nextAction: connected ? null : '运行 /channel connect [worker|leader] 并确认项目路径',
+      nextAction: connected ? null : pending ? '等待旧端点退出或心跳过期；运行 /channel disconnect 可取消恢复'
+        : '运行 /channel connect [worker|leader] [--project <绝对路径>] 并确认项目路径',
       channel: channel?.status() ?? null,
     };
   };
   const tick = () => {
     if (stopped) return;
     try {
-      if (!ctx.isProjectTrusted()) throw new ChannelError('UNTRUSTED_PROJECT', '当前项目未被 Pi 信任');
-      if (realpathSync(ctx.sessionManager.getCwd()) !== projectRoot)
-        throw new ChannelError('PROJECT_MISMATCH', 'Pi 工作目录已变化；请在目标项目中重新运行 /channel connect');
-      channel.heartbeat(owner);
-      if (current) {
-        channel.renew(owner, current.id, current.lease_token);
-        lastError = undefined;
+      let currentCwd;
+      try { currentCwd = canonicalDirectory(ctx.sessionManager.getCwd(), 'Pi 工作目录'); }
+      catch { throw new ChannelError('PROJECT_MISMATCH', 'Pi 工作目录已变化或不可访问；请重新运行 /channel connect'); }
+      if (currentCwd !== connectedCwd)
+        throw new ChannelError('PROJECT_MISMATCH', 'Pi 会话工作目录已变化；请重新运行 /channel connect');
+      let currentRoot;
+      try { currentRoot = canonicalDirectory(projectRootInput, 'Agent Channel 项目根目录'); }
+      catch { throw new ChannelError('PROJECT_MISMATCH', 'Agent Channel 项目根目录已变化或不可访问；请重新运行 /channel connect'); }
+      if (currentRoot !== projectRoot)
+        throw new ChannelError('PROJECT_MISMATCH', 'Agent Channel 项目根目录已变化；请重新运行 /channel connect');
+      if (!ctx.isProjectTrusted()) throw new ChannelError('UNTRUSTED_PROJECT', '当前工作目录所属项目未被 Pi 信任');
+      const busy = !ctx.isIdle() || ctx.hasPendingMessages();
+      if (channel.piCheckpoint(owner, busy || Boolean(current))) {
+        stop({ release: false, clearStatus: false });
+        setIndicator('disconnected');
+        notify('Agent Channel：已在当前轮次结束后按 Leader 请求断开。');
         return;
       }
-      if (!ctx.isIdle() || ctx.hasPendingMessages()) return;
+      if (current) {
+        if (busy) {
+          channel.renew(owner, current.id, current.lease_token);
+          lastError = undefined;
+        } else {
+          const reason = 'PI_RUN_UNCONFIRMED';
+          const row = channel.nack(owner, current.id, current.lease_token, reason);
+          current = undefined;
+          const next = row.status === 'dead' ? '进入异常队列' : '等待重投';
+          setIndicator(row.status === 'dead' ? 'dead' : 'waiting');
+          report(new ChannelError(reason, `Pi 已空闲但未提交回复或确认；消息 ${row.id} ${next}`));
+        }
+        return;
+      }
+      if (busy) return;
       const item = channel.receive(owner);
       if (!item) { lastError = undefined; return; }
       current = item;
@@ -91,54 +228,107 @@ ${item.body}`,
         current = undefined;
         throw error;
       }
-      setStatus(`通信：处理 ${item.id.slice(0, 8)}`);
+      setIndicator('processing', item.id.slice(0, 8));
     } catch (error) {
       report(error);
       if (error.code === 'LEASE_FENCED') {
         current = undefined;
-        setStatus('通信：已连接 · 等待重新领取');
+        setIndicator('lease-expired');
       } else if (['OWNER_FENCED', 'PROJECT_MISMATCH', 'UNTRUSTED_PROJECT'].includes(error.code)) {
         stop({ release: error.code !== 'OWNER_FENCED', clearStatus: false });
-        setStatus('通信：未连接');
+        setIndicator('disconnected');
       }
     }
   };
-  const connect = async (args, commandCtx) => {
-    if (owner && !stopped) return notify('当前 Pi session 已连接。运行 /channel status 查看详情。', 'info', commandCtx.ui);
-    const requestedRole = args.trim() || 'worker';
-    if (!['worker', 'leader'].includes(requestedRole))
-      throw new ChannelError('INVALID_INPUT', '用法：/channel connect [worker|leader]');
-    if (!commandCtx.isProjectTrusted()) throw new ChannelError('UNTRUSTED_PROJECT', '当前项目未被 Pi 信任');
-    const root = realpathSync(commandCtx.sessionManager.getCwd());
-    const sessionId = commandCtx.sessionManager.getSessionId();
-    const sessionName = commandCtx.sessionManager.getSessionName() ?? `Pi ${sessionId.slice(0, 8)}`;
-    const confirmed = await commandCtx.ui.confirm('连接到 Agent Channel？',
-      `项目：${root}\nProvider：Pi\n角色：${requestedRole}\nSession：${sessionName}\n\n确认后只将当前 Pi session 登记到此项目。`);
-    if (!confirmed) return notify('已取消连接；当前 session 未登记。', 'info', commandCtx.ui);
+  const checkBinding = (binding, context) => {
+    if (!context.isProjectTrusted()) throw new ChannelError('UNTRUSTED_PROJECT', '当前项目未被 Pi 信任');
+    try {
+      if (context.sessionManager.getSessionId() === binding.sessionId &&
+          canonicalDirectory(context.sessionManager.getCwd(), 'Pi 工作目录') === binding.workspaceCwd &&
+          canonicalDirectory(binding.rootInput, 'Agent Channel 项目根目录') === binding.root) return;
+    } catch {}
+    throw new ChannelError('PROJECT_MISMATCH', 'Pi session、工作目录或通信根已变化或不可访问，请重新运行 /channel connect');
+  };
 
-    if (commandCtx.sessionManager.getSessionId() !== sessionId || realpathSync(commandCtx.sessionManager.getCwd()) !== root)
-      throw new ChannelError('PROJECT_MISMATCH', '确认期间 Pi session 或工作目录已变化，请重新连接');
+  const openConnection = (binding, context, existingOnly) => {
+    checkBinding(binding, context);
+    const { root, rootInput, rootSource, workspaceCwd, role: requestedRole, sessionId, previous } = binding;
+    if (existingOnly && !existsSync(join(root, '.agent-channel', 'channel.sqlite')))
+      throw new ChannelError('PROJECT_QUEUE_NOT_FOUND', '原项目队列不存在；可重新运行 /channel connect 选择项目');
+    const sessionName = context.sessionManager.getSessionName() ?? `Pi ${sessionId.slice(0, 8)}`;
     const candidate = open(root);
     try {
       const endpoint = candidate.connect({ provider: 'pi', role: requestedRole, sessionId,
-        sessionName, model: modelName(commandCtx.model) });
+        sessionName, model: modelName(context.model) }, { existingOnly, previous, piRuntime: true });
       channel = candidate;
       owner = endpoint.owner;
+      saveBinding(context, { ...binding, previous: { pid: process.pid, ownerFingerprint: ownerFingerprint(owner) } });
+      if (timer) clearTimer(timer);
+      pending = undefined;
       projectRoot = root;
+      projectRootInput = rootInput;
+      projectRootSource = rootSource;
+      connectedCwd = workspaceCwd;
       role = requestedRole;
-      ctx = commandCtx;
+      ctx = context;
       stopped = false;
       lastError = undefined;
+      process.once('exit', releaseOnExit);
       timer = setTimer(tick, 10000);
       timer?.unref?.();
-      setStatus('通信：已连接');
-      notify(`Agent Channel 已连接：${root}（${requestedRole}）`, 'info', commandCtx.ui);
+      setIndicator('connected');
+      notify(`Agent Channel 已连接：${root}（${requestedRole}；来源=${rootSource}；工作目录=${workspaceCwd}）`, 'info', context.ui);
       tick();
     } catch (error) {
       if (channel === candidate) stop();
       else candidate.close();
       throw error;
     }
+  };
+
+  const tryConnection = (binding, context, existingOnly) => {
+    try { openConnection(binding, context, existingOnly); }
+    catch (error) {
+      if (error.code !== 'ENDPOINT_BUSY') {
+        if (pending) stop({ clearStatus: false });
+        throw error;
+      }
+      lastError = errorDetails(error);
+      if (pending) return;
+      pending = binding;
+      setIndicator('reconnecting');
+      notify('Agent Channel：旧 Pi 端点仍占用，释放后会自动接回。', 'warning', context.ui);
+      timer = setTimer(() => {
+        try { tryConnection(binding, context, true); }
+        catch (failure) { report(failure); setIndicator('connect-error'); }
+      }, 2000);
+      timer?.unref?.();
+    }
+  };
+
+  const connect = async (args, commandCtx) => {
+    if (owner && !stopped) return notify('当前 Pi session 已连接。运行 /channel status 查看详情。', 'info', commandCtx.ui);
+    const { role: requestedRole, projectPath } = parseConnectArgs(args);
+    if (!commandCtx.isProjectTrusted()) throw new ChannelError('UNTRUSTED_PROJECT', '当前项目未被 Pi 信任');
+    const workspaceCwd = canonicalDirectory(commandCtx.sessionManager.getCwd(), 'Pi 工作目录');
+    const rootInput = projectPath ?? workspaceCwd;
+    const rootSource = projectPath === undefined ? 'cwd' : 'explicit';
+    const root = canonicalDirectory(rootInput, projectPath === undefined ? 'Pi 工作目录' : '--project 项目路径');
+    const sessionId = commandCtx.sessionManager.getSessionId();
+    const sessionName = commandCtx.sessionManager.getSessionName() ?? `Pi ${sessionId.slice(0, 8)}`;
+    const cwdDescription = root === workspaceCwd ? workspaceCwd : `${workspaceCwd}（与通信项目不同）`;
+    const confirmed = await commandCtx.ui.confirm('连接到 Agent Channel？',
+      `通信项目：${root}\n项目来源：${rootSource === 'explicit' ? '显式指定' : '当前工作目录'}\n会话工作目录：${cwdDescription}\nProvider：Pi\n角色：${requestedRole}\nSession：${sessionName}\n\n此会话以后会自动接回同一个通信项目。/channel disconnect 可关闭自动接回。通信目录不会改变工作目录或文件访问权限。`);
+    if (!confirmed) return notify('已取消连接；当前 session 未登记。', 'info', commandCtx.ui);
+    if (ctx && ctx.sessionManager.getSessionId() !== sessionId)
+      throw new ChannelError('PROJECT_MISMATCH', '确认期间已切换 Pi session，请重新连接');
+    if (owner && !stopped) return;
+    let saved;
+    try { saved = readBinding(commandCtx); } catch {} // Explicit confirmation can replace an unreadable binding.
+    stop({ clearStatus: false });
+    ctx = commandCtx;
+    tryConnection({ sessionId, root, rootInput, rootSource, role: requestedRole, workspaceCwd,
+      previous: saved?.root === root ? saved.previous : undefined }, commandCtx, false);
   };
   const currentMessage = id => {
     requireConnected();
@@ -149,7 +339,7 @@ ${item.body}`,
   };
   const finished = id => {
     if (current?.id === id) current = undefined;
-    setStatus(current ? `通信：处理 ${current.id.slice(0, 8)}` : '通信：已连接');
+    setIndicator(current ? 'processing' : 'connected', current?.id.slice(0, 8));
   };
 
   pi.registerTool({
@@ -200,7 +390,7 @@ ${item.body}`,
     parameters: Type.Object({}),
     async execute() {
       requireConnected();
-      return result(channel.status().members);
+      return result(channel.status().members.filter(member => member.archived_at === null));
     },
   });
   pi.registerTool({
@@ -216,25 +406,43 @@ ${item.body}`,
         ? { toRole: 'leader' } : { toSession: toMemberId }) }));
     },
   });
+  pi.registerTool({
+    name: 'agent_channel_worker_connection', label: 'Agent Channel 管理 Worker 连接',
+    description: '仅项目 Leader 可用。先 diagnose 查看 Worker 的连接和进程状态。release 仅释放已确认退出且没有有效租约的 Pi 端点。request-disconnect 等待当前轮次结束。修改操作须传入诊断返回的 connectionId 和 reason。',
+    parameters: Type.Object({
+      action: Type.Union([Type.Literal('diagnose'), Type.Literal('release'), Type.Literal('request-disconnect')]),
+      memberId: Type.String({ pattern: '^[a-f0-9]{32}$' }),
+      connectionId: Type.Optional(Type.String()), reason: Type.Optional(Type.String()),
+    }),
+    async execute(_id, params) {
+      requireConnected();
+      return result(channel.workerConnection(owner, params));
+    },
+  });
   pi.registerCommand('channel', {
-    description: '连接、查看或断开 Agent Channel：status | connect [worker|leader] | disconnect',
+    description: '连接、查看或断开 Agent Channel：status | connect [worker|leader] [--project <绝对路径>] | disconnect',
     async handler(args, commandCtx) {
-      const [action = 'status', ...rest] = args.trim().split(/\s+/).filter(Boolean);
+      const match = /^(\S+)(?:\s+([\s\S]*))?$/.exec(args.trim());
+      const action = match?.[1] ?? 'status';
+      const rest = match?.[2] ?? '';
       try {
         if (action === 'status') return notify(JSON.stringify(status(), null, 2), lastError ? 'error' : 'info', commandCtx.ui);
-        if (action === 'connect') return await connect(rest.join(' '), commandCtx);
+        if (action === 'connect') return await connect(rest, commandCtx);
         if (action === 'disconnect') {
-          if (!owner || stopped) return notify('当前 Pi session 未连接。', 'info', commandCtx.ui);
+          const file = bindingFile(commandCtx);
+          if (!owner && !pending && (!file || !existsSync(file)))
+            return notify('当前 Pi session 未连接。', 'info', commandCtx.ui);
+          if (file) rmSync(file, { force: true });
           lastError = undefined;
           stop({ clearStatus: false });
-          setStatus('通信：未连接');
-          if (!lastError) notify('当前 Pi session 已从 Agent Channel 断开。', 'info', commandCtx.ui);
+          setIndicator('disconnected');
+          if (!lastError) notify('当前 Pi session 已断开，自动接回已关闭。', 'info', commandCtx.ui);
           return;
         }
-        throw new ChannelError('INVALID_INPUT', '用法：/channel status | /channel connect [worker|leader] | /channel disconnect');
+        throw new ChannelError('INVALID_INPUT', '用法：/channel status | /channel connect [worker|leader] [--project <绝对路径>] | /channel disconnect');
       } catch (error) {
         report(error, commandCtx.ui);
-        if (!owner) setStatus('通信：未连接 · /channel status');
+        if (!owner && action === 'connect') setIndicator(pending ? 'reconnecting' : 'connect-error');
       }
     },
   });
@@ -242,9 +450,14 @@ ${item.body}`,
     stop();
     ctx = context;
     lastError = undefined;
-    setStatus('通信：未连接 · /channel connect');
+    setIndicator('unconnected');
+    try {
+      const saved = readBinding(context);
+      if (saved) tryConnection(saved, context, true);
+    } catch (error) { report(error); setIndicator('connect-error'); }
   });
   pi.on('session_shutdown', () => stop());
+  pi.on('resources_discover', () => { indicator.paint(); });
   pi.on('model_select', (event, context) => {
     if (!owner || !channel) return;
     try {

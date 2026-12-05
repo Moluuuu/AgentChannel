@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     strategy:
@@ -17,3 +20,4 @@ jobs:
         with:
           node-version: 24
       - run: npm test
+      - run: node build-desktop-plugin.mjs

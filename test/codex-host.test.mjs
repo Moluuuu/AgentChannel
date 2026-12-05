@@ -51,6 +51,20 @@ test('stdout 断开即使没有子进程退出事件也立即拒绝待回执 RPC
   assert.equal(host.pending.size, 0);
 });
 
+test('App Server 拒绝 RPC 时保留宿主返回的具体原因', async t => {
+  let host;
+  host = fakeHost(t, { write(bytes, _, done) {
+    const frame = JSON.parse(bytes);
+    queueMicrotask(() => host.child.stdout.write(`${JSON.stringify({
+      id: frame.id, error: { code: -32600, message: 'thread already has an active writer' },
+    })}\n`));
+    done();
+  } });
+  await assert.rejects(host.read('thread', true), {
+    code: 'HOST_REJECTED', message: /thread already has an active writer/,
+  });
+});
+
 test('关闭有超时上限，kill 成功或 exit 事件都不能代替 close', async t => {
   const host = fakeHost(t);
   let kills = 0;

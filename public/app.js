@@ -5,6 +5,8 @@ const state = {
   mode: 'overview',
   taskId: null,
   showIdentity: false,
+  showArchived: false,
+  workerManagement: false,
   agent: null,
   filter: 'all',
   query: '',
@@ -21,6 +23,7 @@ const nodes = {
   projectSelect: $('#project-select'),
   conversationList: $('#conversation-list'),
   memberList: $('#member-list'),
+  archiveFilter: $('#archive-filter'),
   memberScroll: $('#member-scroll'),
   title: $('#conversation-title'),
   subtitle: $('#conversation-subtitle'),
@@ -32,9 +35,13 @@ const nodes = {
   context: $('#context-button'),
   filters: $('#filter-control'),
   lastSync: $('#last-sync'),
+  readOnly: $('#readonly-label'),
   search: $('#search-input'),
   refresh: $('#refresh-button'),
   inspectorTitle: $('#inspector-title'),
+  workerControls: $('#worker-controls'),
+  workerConfirm: $('#worker-remove-confirm'),
+  workerResult: $('#worker-result'),
 };
 
 const providerNames = { codex: 'Codex', pi: 'Pi' };
@@ -46,6 +53,9 @@ const eventNames = {
   connected: 'session 已连接', disconnected: 'session 已断开', queued: '消息已入队', claimed: '消息已领取',
   acked: '消息已确认', retry: '消息进入重试', dead: '投递进入失败队列', broadcasted: '项目公告已发布',
   model_changed: '模型已更新', session_registered: 'session 已登记', role_changed: '角色已调整',
+  session_archived: 'Worker 已归档', session_restored: 'Worker 已恢复', session_unregistered: '成员已删除',
+  worker_endpoint_released: '旧 Worker 端点已释放', worker_disconnect_requested: 'Leader 已请求断开 Worker',
+  worker_disconnected_gracefully: 'Worker 已正常断开',
   read: 'session 已读',
 };
 
@@ -86,6 +96,7 @@ function setProjects(projects) {
   if (!current) {
     state.projectId = projects[0]?.id ?? null;
     state.snapshot = null;
+    state.showArchived = false;
   }
   if (!changed) return !current;
   nodes.projectSelect.replaceChildren();
@@ -135,7 +146,15 @@ function renderSidebar() {
   nodes.conversationList.append(addNavButton({ mode: 'tasks', title: '任务记录' }));
   nodes.conversationList.append(addNavButton({ mode: 'room', title: '项目群聊' }));
 
-  const members = [...(state.snapshot?.members ?? [])].sort((a, b) => Number(b.role === 'leader') - Number(a.role === 'leader'));
+  const allMembers = state.snapshot?.members ?? [];
+  const archivedCount = allMembers.filter(item => item.archivedAt != null).length;
+  if (!archivedCount) state.showArchived = false;
+  nodes.archiveFilter.hidden = archivedCount === 0;
+  nodes.archiveFilter.textContent = `已归档 (${archivedCount})`;
+  nodes.archiveFilter.setAttribute('aria-pressed', String(state.showArchived));
+  nodes.memberList.setAttribute('aria-label', state.showArchived ? '已归档成员' : '项目成员');
+  const members = allMembers.filter(item => (item.archivedAt != null) === state.showArchived)
+    .sort((a, b) => Number(b.role === 'leader') - Number(a.role === 'leader'));
   for (const item of members) {
     const trailing = el('span', 'nav-trailing');
     const presence = el('span', `nav-presence${item.online || (item.managed && state.snapshot.controllerOnline && !item.hostError) ? ' online' : ''}`);
@@ -143,7 +162,7 @@ function renderSidebar() {
     presence.setAttribute('aria-label', presenceLabel(item));
     trailing.append(presence);
     const pending = countFor(item.id, 'pending') + countFor(item.id, 'inflight') + countFor(item.id, 'dead');
-    if (pending) trailing.append(el('span', 'nav-count', pending));
+    if (pending && item.archivedAt == null) trailing.append(el('span', 'nav-count', pending));
     nodes.memberList.append(addNavButton({ mode: 'agent', memberId: item.id, provider: item.provider,
       title: item.sessionName, subtitle: `${roleNames[item.role] ?? item.role} · ${providerNames[item.provider] ?? item.provider}`,
       avatar: (providerNames[item.provider] ?? item.provider).toUpperCase().slice(0, 2), trailing }));
@@ -262,6 +281,7 @@ function createBroadcastCard(post) {
 }
 
 function presenceLabel(item) {
+  if (item.archivedAt != null) return '已归档';
   if (item.hostError) return '托管异常';
   if (item.managed) {
     if (!state.snapshot.controllerOnline) return '托管服务未运行';
@@ -342,10 +362,11 @@ function renderOverview(data) {
   }
   recent.sort((a, b) => Number(b.request.createdAt) - Number(a.request.createdAt));
   const running = recent.filter(item => item.request.status === 'inflight').length;
-  const online = data.members.filter(item => item.online || (item.managed && data.controllerOnline && !item.hostError)).length;
+  const members = data.members.filter(item => item.archivedAt == null);
+  const online = members.filter(item => item.online || (item.managed && data.controllerOnline && !item.hostError)).length;
   const summary = el('dl', 'overview-summary');
   for (const [value, label, tone] of [
-    [`${online}/${data.members.length}`, '成员在线', 'online'],
+    [`${online}/${members.length}`, '成员在线', 'online'],
     [running, '任务运行中', 'running'],
     [attention.length, '需要关注', attention.length ? 'attention' : 'clear'],
   ]) {
@@ -493,12 +514,16 @@ function eventDescription(event) {
   if (event.type === 'retry' || event.type === 'dead') return `${actor} · ${detail.reason ?? '检查投递详情'}`;
   if (event.type === 'broadcasted') return `${actor} · ${detail.recipients?.length ?? 0} 个接收 session`;
   if (event.type === 'model_changed') return `${actor} · ${detail.model ?? '模型未知'}`;
+  if (event.type === 'worker_disconnect_requested' || event.type === 'worker_endpoint_released')
+    return `${actor} → ${memberLabel(detail.memberId)} · ${detail.reason}`;
+  if (event.type === 'worker_disconnected_gracefully') return `${memberLabel(detail.requestedBy)} → ${actor} · ${detail.reason}`;
   return actor;
 }
 
 function renderEvents(memberId = null) {
   const list = el('ul', 'event-list');
-  const events = (state.snapshot?.events ?? []).filter(event => !memberId || event.actor_member_id === memberId).slice(0, 7);
+  const events = (state.snapshot?.events ?? []).filter(event => !memberId || event.actor_member_id === memberId ||
+    (event.type.startsWith('worker_') && event.detail?.memberId === memberId)).slice(0, 7);
   if (!events.length) return el('p', 'empty-copy', '暂无事件记录');
   for (const event of events) {
     const item = el('li', 'event-item');
@@ -533,6 +558,7 @@ function renderInspector() {
   const selectedMessage = data?.messages.find(message => message.id === state.selectedId);
   const post = state.mode === 'room' ? data?.broadcasts.find(entry => entry.id === state.selectedId) : null;
   const visible = Boolean(post || selectedMessage || (state.showIdentity && item));
+  renderWorkerControls(visible && !post && !selectedMessage ? item : null);
   if (!visible) {
     if (nodes.panel.open) nodes.panel.close();
     return;
@@ -586,6 +612,7 @@ function renderInspector() {
     info.append(detailGrid([
       ['角色', roleNames[item.role]], ['来源', providerNames[item.provider] ?? item.provider],
       ['模型', item.model ?? '未上报'], ['状态', presenceLabel(item)],
+      ...(item.archivedAt != null ? [['归档时间', fmtTime(item.archivedAt, true)]] : []),
     ]));
     if (item.hostError) info.append(el('p', 'error-copy', item.hostError));
     const queue = section('消息队列');
@@ -606,7 +633,8 @@ function renderInspector() {
 function render() {
   const currentProject = state.projects.find(project => project.id === state.projectId);
   const members = state.snapshot?.members ?? [];
-  if (!members.some(item => item.id === state.agent)) state.agent = members.find(item => item.role === 'leader')?.id ?? members[0]?.id ?? null;
+  if (!members.some(item => item.id === state.agent)) state.agent = members.find(item => item.role === 'leader')?.id
+    ?? members.find(item => item.archivedAt == null)?.id ?? null;
   renderSidebar();
   const item = member(state.agent);
   nodes.context.hidden = !(state.mode === 'tasks' && state.taskId) && !(state.mode === 'agent' && item);
@@ -634,12 +662,94 @@ function render() {
   renderInspector();
 }
 
-async function jsonRequest(path) {
-  const response = await fetch(path, { cache: 'no-store', headers: { Accept: 'application/json' } });
+async function jsonRequest(path, options = {}) {
+  const response = await fetch(path, { cache: 'no-store', headers: { Accept: 'application/json' }, ...options });
   const body = await response.json();
   if (!response.ok) throw new Error(body.message ?? body.error ?? `HTTP ${response.status}`);
   return body;
 }
+
+let workerTarget = null;
+let workerBusy = false;
+function renderWorkerControls(item) {
+  const target = state.workerManagement && item?.role === 'worker' ? `${state.projectId}/${item.id}` : null;
+  nodes.workerControls.hidden = !target;
+  if (workerTarget !== target) {
+    workerTarget = target;
+    nodes.workerConfirm.hidden = true;
+    nodes.workerResult.hidden = true;
+  }
+  if (!target) return;
+  nodes.workerControls.querySelector('[data-worker-action="archive"]').hidden = item.archivedAt != null;
+  nodes.workerControls.querySelector('[data-worker-action="restore"]').hidden = item.archivedAt == null;
+  for (const button of nodes.workerControls.querySelectorAll('button')) button.disabled = workerBusy;
+}
+
+nodes.workerControls.addEventListener('click', async event => {
+  const action = event.target.closest('button')?.dataset.workerAction;
+  if (!action || !workerTarget || workerBusy) return;
+  const button = name => nodes.workerControls.querySelector(`[data-worker-action="${name}"]`);
+  if (action === 'confirm' || action === 'cancel') {
+    nodes.workerConfirm.hidden = action === 'cancel';
+    nodes.workerResult.hidden = true;
+    button(action === 'confirm' ? 'cancel' : 'confirm').focus();
+    return;
+  }
+  const target = workerTarget;
+  const projectId = state.projectId;
+  const item = member(state.agent);
+  workerBusy = true;
+  renderWorkerControls(item);
+  nodes.workerResult.hidden = false;
+  nodes.workerResult.classList.remove('error-copy');
+  nodes.workerResult.textContent = '正在更新…';
+  try {
+    await jsonRequest(`/api/projects/${projectId}/workers/${item.id}/${action}`, { method: 'POST' });
+    if (state.projectId !== projectId) return;
+    if (action === 'remove' && state.agent === item.id) {
+      state.mode = 'overview';
+      state.showIdentity = false;
+      state.agent = null;
+    } else if (workerTarget === target) {
+      state.showArchived = action === 'archive';
+      nodes.workerConfirm.hidden = true;
+      nodes.workerResult.textContent = action === 'archive' ? 'Worker 已归档。' : 'Worker 已恢复，可以重新接入。';
+    }
+    await refresh({ quiet: true });
+  } catch (error) {
+    if (workerTarget === target) {
+      nodes.workerResult.classList.add('error-copy');
+      nodes.workerResult.textContent = error.message;
+    }
+  } finally {
+    workerBusy = false;
+    renderInspector();
+    if (workerTarget === target && nodes.panel.open) {
+      const next = [...nodes.workerControls.querySelectorAll('button')]
+        .find(control => !control.disabled && !control.closest('[hidden]'));
+      next?.focus();
+    }
+  }
+});
+
+const desktopSelect = $('#desktop-mode');
+const desktopControl = $('#desktop-mode-control');
+const desktopResult = $('#desktop-mode-result');
+desktopSelect.addEventListener('change', async () => {
+  const id = state.projectId;
+  desktopSelect.disabled = true;
+  desktopResult.hidden = false;
+  try {
+    await jsonRequest(`/api/projects/${id}/desktop?mode=${desktopSelect.value}`, {method:'POST'});
+    desktopResult.textContent = desktopSelect.value === 'active'
+      ? '已允许按需打开原对话；可能切换 Codex App 的当前会话。' : '已停止主动唤醒，不会清队列。';
+  } catch (error) {
+    desktopResult.textContent = `设置失败：${error.message}`;
+  } finally {
+    desktopSelect.disabled = false;
+    void refresh({quiet:true});
+  }
+});
 
 async function refresh({ quiet = false, toEnd = false } = {}) {
   if (state.busy) { state.pendingRefresh = true; return; }
@@ -650,7 +760,10 @@ async function refresh({ quiet = false, toEnd = false } = {}) {
   }
   try {
     const directory = await jsonRequest('/api/projects');
+    state.workerManagement = Boolean(directory.desktopControl);
+    nodes.readOnly.hidden = state.workerManagement;
     if (setProjects(directory.projects)) render();
+    desktopControl.hidden = !directory.desktopControl || !state.projectId;
     if (!state.projectId) {
       state.snapshot = null;
       render();
@@ -660,6 +773,10 @@ async function refresh({ quiet = false, toEnd = false } = {}) {
     }
     requestedProjectId = state.projectId;
     const snapshot = await jsonRequest(`/api/projects/${encodeURIComponent(requestedProjectId)}/snapshot`);
+    if (directory.desktopControl) {
+      const control = await jsonRequest(`/api/projects/${requestedProjectId}/desktop`);
+      if (state.projectId === requestedProjectId && !desktopSelect.disabled) desktopSelect.value = control.mode;
+    }
     if (state.projectId !== requestedProjectId) return;
     const changed = JSON.stringify(state.snapshot) !== JSON.stringify(snapshot);
     state.snapshot = snapshot;
@@ -694,6 +811,7 @@ nodes.projectSelect.addEventListener('change', () => {
   state.query = '';
   state.filter = 'all';
   state.showIdentity = false;
+  state.showArchived = false;
   state.selectedId = null;
   render();
   void refresh({ toEnd: true });
@@ -714,6 +832,10 @@ function selectNavigation(event) {
 }
 nodes.conversationList.addEventListener('click', selectNavigation);
 nodes.memberList.addEventListener('click', selectNavigation);
+nodes.archiveFilter.addEventListener('click', () => {
+  state.showArchived = !state.showArchived;
+  renderSidebar();
+});
 nodes.memberList.addEventListener('scroll', () => requestAnimationFrame(updateMemberScroll), { passive: true });
 nodes.memberScroll.addEventListener('click', () => {
   const atEnd = nodes.memberList.scrollLeft + nodes.memberList.clientWidth >= nodes.memberList.scrollWidth - 2;

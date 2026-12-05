@@ -2,7 +2,7 @@ import { createServer } from 'node:http';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Channel } from './channel.mjs';
+import { Channel, ChannelError } from './channel.mjs';
 import { ManagedCodex } from './managed-codex.mjs';
 import { listProjects, projectById } from './project-registry.mjs';
 
@@ -96,6 +96,7 @@ function snapshot(project) {
         sessionName: member.session_name,
         model: member.model,
         online: member.online,
+        archivedAt: member.archived_at,
         heartbeatAt: member.heartbeat_at,
         createdAt: member.created_at,
         queue: state.queue.filter(item => item.recipient_member_id === member.id),
@@ -132,15 +133,53 @@ function snapshot(project) {
   } finally { channel.close(); }
 }
 
-export function createWebServer({ hubRoot = process.cwd(), port = 4173 } = {}) {
+export function createWebServer({ hubRoot = process.cwd(), port = 4173, desktop = null } = {}) {
   const hub = realpathSync(hubRoot);
   const server = createServer((req, res) => {
     const host = (req.headers.host ?? '').toLowerCase();
     if (!/^(localhost|127\.0\.0\.1)(:\d+)?$/.test(host)) return send(res, 403, { error: 'LOCAL_HOST_ONLY' });
-    if (req.method !== 'GET') return send(res, 405, { error: 'METHOD_NOT_ALLOWED' });
     let url;
     try { url = new URL(req.url ?? '/', 'http://127.0.0.1'); }
     catch { return send(res, 400, { error: 'INVALID_URL' }); }
+
+    const worker = /^\/api\/projects\/([a-f0-9]{16})\/workers\/([a-f0-9]{32})\/(archive|restore|remove)$/.exec(url.pathname);
+    if (desktop && worker && req.method === 'POST') {
+      if (req.headers.origin !== `http://${host}`) return send(res, 403, { error: 'SAME_ORIGIN_REQUIRED' });
+      const [, projectId, memberId, action] = worker;
+      let channel;
+      try {
+        const project = projectById(projectId, hub);
+        if (!project?.available || !existsSync(join(project.root, '.agent-channel', 'channel.sqlite')))
+          return send(res, 404, { error: 'PROJECT_NOT_FOUND', message: '项目或现有通信队列不可用' });
+        channel = new Channel(project.root);
+        const result = action === 'remove' ? channel.unregisterSession(memberId)
+          : channel.setWorkerArchived(memberId, action === 'archive');
+        return send(res, 200, result);
+      } catch (error) {
+        if (error instanceof ChannelError) return send(res, error.code === 'SESSION_NOT_FOUND' ? 404 : 409,
+          { error: error.code, message: error.message, details: error.details });
+        return send(res, 503, { error: 'WORKER_MANAGEMENT_FAILED', message: '无法更新 Worker，请刷新后重试' });
+      } finally { channel?.close(); }
+    }
+
+    const control = /^\/api\/projects\/([a-f0-9]{16})\/desktop$/.exec(url.pathname);
+    if (desktop && control) {
+      const id = control[1];
+      try {
+        if (req.method === 'GET') {
+          if (!projectById(id, hub)) return send(res, 404, { error: 'PROJECT_NOT_FOUND' });
+          return send(res, 200, {mode:desktop.mode(id),receipts:desktop.receipts(id)});
+        }
+        if (req.method === 'POST') {
+          const mode = url.searchParams.get('mode');
+          if (req.headers.origin !== `http://${host}`) return send(res,403,{error:'SAME_ORIGIN_REQUIRED'});
+          if (!projectById(id,hub)) return send(res,404,{error:'PROJECT_NOT_FOUND'});
+          if (!['active','done'].includes(mode)) return send(res,400,{error:'INVALID_MODE'});
+          return send(res,200,{mode:desktop.setMode(id,mode)});
+        }
+      } catch (error) { return send(res,503,{error:error.code??'DESKTOP_CONTROL_FAILED',message:error.message}); }
+    }
+    if (req.method !== 'GET') return send(res, 405, { error: 'METHOD_NOT_ALLOWED' });
 
     if (url.pathname === '/favicon.ico') {
       res.writeHead(204, baseHeaders);
@@ -153,7 +192,7 @@ export function createWebServer({ hubRoot = process.cwd(), port = 4173 } = {}) {
           available: project.available,
           databaseAvailable: existsSync(join(project.root, '.agent-channel', 'channel.sqlite')),
         }));
-        return send(res, 200, { projects });
+        return send(res, 200, { projects, desktopControl: Boolean(desktop) });
       } catch (error) { return send(res, 500, { error: error.code ?? 'PROJECT_REGISTRY_ERROR', message: error.message }); }
     }
     const match = /^\/api\/projects\/([a-f0-9]{16})\/snapshot$/.exec(url.pathname);

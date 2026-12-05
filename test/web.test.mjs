@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { request } from 'node:http';
@@ -29,8 +29,8 @@ function seed(root, suffix) {
   } finally { channel.close(); }
 }
 
-async function listen(t, hubRoot) {
-  const server = createWebServer({ hubRoot });
+async function listen(t, hubRoot, desktop = null) {
+  const server = createWebServer({ hubRoot, desktop });
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(0, '127.0.0.1', resolve);
@@ -39,10 +39,11 @@ async function listen(t, hubRoot) {
   return server;
 }
 
-function httpCall(server, path, { method = 'GET', host = '127.0.0.1' } = {}) {
+function httpCall(server, path, { method = 'GET', host = '127.0.0.1', origin } = {}) {
   const address = server.address();
   return new Promise((resolve, reject) => {
-    const req = request({ hostname: '127.0.0.1', port: address.port, path, method, headers: { host } }, res => {
+    const req = request({ hostname: '127.0.0.1', port: address.port, path, method,
+      headers: origin ? { host, origin } : { host } }, res => {
       const chunks = [];
       res.on('data', chunk => chunks.push(chunk));
       res.on('end', () => {
@@ -117,6 +118,37 @@ test('本机服务拒绝写请求和非本机 Host', async t => {
   assert.equal(foreignHost.body.error, 'LOCAL_HOST_ONLY');
 });
 
+test('Desktop Web 管理 Worker，保留已归档历史并拒绝跨来源或删除有历史的成员', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'agent-channel-worker-web-'));
+  const project = registerProject(root, root);
+  const server = await listen(t, root, {});
+  const channel = new Channel(root);
+  t.after(() => { channel.close(); rmSync(root, { recursive: true, force: true }); });
+  const leader = channel.connect({ provider: 'pi', role: 'leader', sessionId: 'leader', sessionName: 'Lead' });
+  const worker = channel.connect({ provider: 'codex', role: 'worker', sessionId: 'worker', sessionName: 'Worker' });
+  const unused = channel.registerSession({ provider: 'pi', role: 'worker', sessionId: 'unused', sessionName: 'Unused' });
+  const base = `/api/projects/${project.id}`;
+  const host = `127.0.0.1:${server.address().port}`;
+  const manage = (member, action, origin = `http://${host}`) =>
+    httpCall(server, `${base}/workers/${member.memberId}/${action}`, { method: 'POST', host, origin });
+  assert.equal((await manage(worker, 'archive', 'https://other.test')).status, 403);
+  assert.equal((await manage(leader, 'archive')).body.error, 'WORKER_REQUIRED');
+  assert.equal((await manage(worker, 'archive')).body.error, 'SESSION_ONLINE');
+  const notice = channel.send(leader.owner, { toSession: worker.memberId, kind: 'notice', key: 'history', subject: 'Notice', body: 'Kept' });
+  const claim = channel.receive(worker.owner);
+  channel.ack(worker.owner, claim.id, claim.lease_token);
+  channel.disconnect(worker.owner);
+  const archive = await manage(worker, 'archive');
+  assert.equal(archive.status, 200);
+  const snapshot = (await httpCall(server, `${base}/snapshot`)).body;
+  assert.equal(snapshot.members.find(member => member.id === worker.memberId).archivedAt, archive.body.archivedAt);
+  assert.equal(snapshot.messages.find(message => message.id === notice.id).status, 'acked');
+  assert.equal((await manage(worker, 'remove')).body.error, 'SESSION_HAS_HISTORY');
+  assert.equal((await manage(worker, 'restore')).body.archivedAt, null);
+  assert.equal((await manage(unused, 'remove')).status, 200);
+  assert.equal((await httpCall(server, `${base}/snapshot`)).body.members.some(member => member.id === unused.memberId), false);
+});
+
 test('显式注册新项目会初始化隔离队列', t => {
   const base = mkdtempSync(join(tmpdir(), 'caoxiu-project-add-'));
   const hubRoot = join(base, 'hub');
@@ -128,8 +160,8 @@ test('显式注册新项目会初始化隔离队列', t => {
   const project = registerProject(hubRoot, projectRoot, 'New project');
   const db = new DatabaseSync(join(projectRoot, '.agent-channel', 'channel.sqlite'), { readOnly: true });
   try {
-    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 4);
-    assert.equal(db.prepare("SELECT value FROM meta WHERE key='root'").get().value, projectRoot);
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 5);
+    assert.equal(db.prepare("SELECT value FROM meta WHERE key='root'").get().value, realpathSync(projectRoot));
   } finally { db.close(); }
   assert.equal(listProjects(hubRoot).some(item => item.id === project.id), true);
 });

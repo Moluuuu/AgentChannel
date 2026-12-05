@@ -11,8 +11,9 @@ export class ManagedCodex {
 
   configure(memberId, enabled) {
     return this.channel.tx(() => {
-      const member = this.db.prepare("SELECT id FROM members WHERE id=? AND provider='codex'").get(memberId ?? null);
+      const member = this.db.prepare("SELECT id,archived_at FROM members WHERE id=? AND provider='codex'").get(memberId ?? null);
       check(member, 'CODEX_MEMBER_REQUIRED', '指定一个已登记的 Codex memberId');
+      if (enabled) check(member.archived_at === null, 'SESSION_ARCHIVED', '该 Worker 已归档，请先恢复再接入');
       check(!this.active(memberId), 'TURN_ACTIVE', '该会话仍有运行中或未核实的 turn');
       this.channel.settle();
       check(!this.db.prepare("SELECT 1 FROM messages WHERE recipient_member_id=? AND status='inflight'").get(memberId),

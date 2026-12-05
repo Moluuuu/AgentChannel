@@ -1,13 +1,16 @@
 # Agent Channel
 
+[![CI](https://github.com/Moluuuu/AgentChannel/actions/workflows/ci.yml/badge.svg)](https://github.com/Moluuuu/AgentChannel/actions/workflows/ci.yml)
+[![MIT License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Agent Channel 是面向 Pi、Codex 及未来 agent harness 的本地持久通信工具。每个项目由明确的绝对根目录隔离；一个项目最多有一个 leader，可由 Pi 或 Codex session 担任，其他 session 均为 worker。leader 与 provider 无关，同一项目不可能同时有 Pi 和 Codex 两个 leader。消息、已读/确认状态和审计持久化到项目的 `.agent-channel/channel.sqlite`。
 
-通信核心独立于 Web 页面。Pi 通过原生扩展收件；Codex 支持当前桌面对话的显式 Skill/CLI，以及需要空闲自动收件时使用的专用 App Server Supervisor。只读观察台是可选组件，不是投递路径。当前版本尚未发布为稳定版；仓库使用 GitHub 初始化时加入的 [MIT License](LICENSE)。
+Pi 扩展和 Codex App 插件共用 SQLite 队列，支持两个宿主之间的四种消息方向。Web 控制台用于查看项目、任务和回执，也可管理 Worker。Windows 上的 Codex App 自动投递属于预览功能。显式收件和独立 App Server 托管可按需使用。查看[支持范围](docs/STATUS.md)、[贡献指南](CONTRIBUTING.md)和[安全政策](SECURITY.md)。
 
 ## 前置条件与入口
 
 - Node.js 24 或更新版本，支持 `node:sqlite`。当前现场验收环境为 Windows。
-- 两端使用同一个项目目录，目录应位于本机磁盘。不要将运行数据库放在网络盘、同步盘或两个项目间复制。
+- 所有通信成员使用同一个通信项目绝对路径；各 Pi session 的代码工作目录可以不同。通信目录应位于本机磁盘，不要将运行数据库放在网络盘、同步盘或两个项目间复制。
 - Pi 1.5.0，项目已信任。会话名称可留空，登记身份使用 Pi 的稳定 session ID。
 - 本地协作按同一操作系统用户信任模型运行。端点 owner 和消息 lease token 只隔离过期消费者，不构成操作系统权限或认证边界。
 - 消息不得携带密钥、Cookie、凭据或真实 `.env` 值。通道不需要这些信息。
@@ -20,24 +23,71 @@ node cli.mjs status --project-root 'D:\path\to\your-project'
 npm test
 ```
 
-除 `web` 和 `supervise` 外，CLI 命令均单次退出。成功返回 `{"ok":true,"result":...}`；失败返回非零退出码及 `{"ok":false,"error":{"code":...,"message":...}}`。文件正文为 UTF-8。未知命令或多余参数会失败。
+除 `web` 和 `supervise` 外，CLI 命令均单次退出。成功返回 `{"ok":true,"result":...}`；失败返回非零退出码及 `{"ok":false,"error":{"code":...,"message":...}}`。`LEASE_FENCED` 另带 `error.details`，包含失效类别、状态和剩余时限；不包含 owner、session ID 或 lease token 原值。文件正文为 UTF-8。未知命令或多余参数会失败。
+
+## Windows Codex App：单插件自动通信
+
+在 PowerShell 7 中克隆并进入仓库，再构建、安装本地插件。
+
+```powershell
+git clone https://github.com/Moluuuu/AgentChannel.git
+Set-Location AgentChannel
+node build-desktop-plugin.mjs
+codex plugin marketplace add (Join-Path (Get-Location).Path 'dist/desktop-marketplace')
+codex plugin add agent-channel-desktop@agent-channel-local
+```
+
+上述操作只安装一个插件。插件自带通信核心、Web 和唤醒程序，不需要安装 MCP、旧 Skill 或 Supervisor。Windows、Node.js 24+ 和 PowerShell 7 是运行前提。若 App 尚未显示新安装的技能，按桌面插件流程刷新/重新打开 App；不要为每个对话分别安装。
+
+1. 在 Codex App 使用 `$agent-channel-desktop start` 启动本机控制台。Windows 唤醒程序需要从实际桌面用户环境启动；如请求本机执行授权，请先核对它是插件内的 `desktop-entry.mjs`。默认 Web 地址是 `http://127.0.0.1:4176`。
+2. 每个目标对话分别用 `$agent-channel-desktop connect leader --project "<通信根绝对路径>"` 或 `connect worker --project "<通信根绝对路径>"`。它们仍使用各自的工作目录。默认项目为 Done；在 Web 选 Active 才允许自动投递和按需打开对话。
+3. Leader 用同一技能在已接入项目派发任务。已加载的 App 会话直接排队；确认未加载且有待处理消息时，插件才打开原会话。Done 停止新的主动唤醒，不取消已提交的 Codex 通知、不打断轮次、不清空队列。
+
+深链接可能切换 App 对话；Windows 加载状态探测不确定时不猜测、不打开。每条消息、每次领取代际的通知与深链接有独立持久去重记录；进程崩溃或提交结果不确定时不盲目补发。长任务须续租。这条路径未提供自动中断。
+
+### Worker 管理
+
+在 4176 控制台打开项目，选中 Pi 或 Codex Worker，再打开「会话资料」。
+
+- **归档**需要 Worker 已离线，且没有待领取或未确认的收件和未完成的外发请求。归档后该成员移入「已归档」，停止派发、公告投递和自动唤醒，保留身份、历史和回执。
+- **恢复**让成员回到项目列表。用原会话重新接入后可继续自动收件，原成员 ID 保持不变。
+- **删除**须二次确认，仅可移除离线且无通信历史的误登记成员。Pi 与 Codex 的原始会话仍然可用。
+
+Worker 管理使用 schema v5。升级现有项目时，先让 Pi 与 Codex 都使用新版，再执行写操作。第一个新版写入端会升级项目队列，旧版入口此后无法重新打开该队列。Web 的只读查看支持 v3 至 v5。
+
+### Leader 恢复 Worker 连接
+
+Pi Leader 可调用 `agent_channel_worker_connection`。Codex App Leader 可通过 Agent Channel Desktop 技能调用下表中的插件命令。目标使用本项目的 Worker 成员 ID。
+
+| 操作 | Pi 工具的 `action` | Codex Desktop 命令 |
+| --- | --- | --- |
+| 查看心跳、连接标识、本机进程状态和有效租约数 | `diagnose` | `worker-diagnose <project-id> <member-id>` |
+| 确认原 Pi 进程已退出并且没有有效租约时释放 | `release` | `worker-release <project-id> <member-id> <connection-id> <reason>` |
+| 请求仍在运行的 Pi Worker 在当前轮次结束后断开 | `request-disconnect` | `worker-request-disconnect <project-id> <member-id> <connection-id> <reason>` |
+
+写操作使用刚诊断得到的 `connectionId`，并填写 `reason`。`WORKER_CONNECTION_CHANGED` 表示目标已断开或重连，需要重新诊断。`request-disconnect` 返回的是请求已登记。Pi 会在空闲后断开并写入 `worker_disconnected_gracefully`，现有任务可完成回复和确认，后面的消息留在队列中。断开只影响通信连接，Pi 进程和用户会话仍可继续使用。恢复原 Pi 会话时仍可使用已保存的绑定。
+
+目标运行新版 Pi 扩展时才提供进程凭据和协作断开能力。其他 Worker 仍可查看其心跳和租约，进程状态可能为 `unknown`。CLI 提供对应的 `worker-*` 子命令，指定 `--project-root`、Leader 的 `--owner`、Worker 的 `--session`，以及写操作需要的 `--connection` 和 `--reason`。
 
 ## 首次连接 Pi
 
-Agent Channel 按 Pi package 分发，避免把协议核心复制到每个业务项目。开发阶段可从本地 checkout 安装：
+Agent Channel 按 Pi package 分发。在已克隆的 Agent Channel 仓库中运行以下命令。
 
 ```powershell
-pi install 'D:\path\to\agent-channel'
+pi install (Get-Location).Path
 ```
 
-正式发布后将改为安装固定版本的 Git package；当前版本不会自动发布到 npm。安装会让 Pi 在用户级配置中登记这个扩展包，因此只在你明确选择安装的环境执行。扩展加载和 `/reload` 都不会自动登记 session。
+安装会让 Pi 在用户级配置中登记该扩展包。每个新 session 或 fork 出来的 session 都需要先显式接入。
 
-1. 在目标项目的 Pi 会话中执行 `/reload` 载入扩展。状态栏显示 `通信：未连接`。
-2. 运行 `/channel connect worker`，核对显示的项目绝对路径、会话及角色后确认。要加入另一个项目，请在对应项目目录打开 Pi。只有项目尚无其他 leader，或当前 session 本来就是 leader，才能使用 `/channel connect leader`。
-3. 用 `/channel status` 核对 `state`、`sessionId`、`projectRoot` 和 `lastError`。`disconnected` 表示当前会话尚未接入，`error` 表示存在连接故障，`connected` 表示已接入。
-4. `/channel disconnect` 释放在线端点，保留成员和待处理消息。再次 `/reload` 或切换 Pi 会话也会释放连接，之后用 `/channel connect` 显式接回。
+1. 在 Pi session 中执行 `/reload` 载入扩展。使用 Sakura Cyberdeck 的 Zentui 编辑器时，`AC` 在模型与思考强度所在行的最右侧。其他编辑器在输入区下方显示 `AC`。[状态字样与实现说明](docs/pi-zentui-status.md)
+2. 为协作成员选定同一个已存在的本机目录，例如 `C:\Projects\channels\demo`。数据库保存在该目录的 `.agent-channel/channel.sqlite`。
+3. Leader 执行 `/channel connect leader --project "C:\Projects\channels\demo"`，每个 Worker 执行 `/channel connect worker --project "C:\Projects\channels\demo"`。在确认框核对通信目录和会话工作目录。成员可以在不同工作目录中运行。省略 `--project` 时使用当前工作目录。
+4. 用 `/channel status` 核对 `state`、`sessionId`、`projectRoot`、`projectRootSource`、`workspaceCwd` 和 `lastError`。`projectRoot` 是共享队列位置，`workspaceCwd` 是当前代码工作区；显式参数连接时来源为 `explicit`，默认连接时为 `cwd`。
+5. 首次成功接入时，Pi 在本地会话文件旁保存项目和角色。正常退出、`/reload` 或切走会先释放端点。下次打开同一个会话并位于原工作目录时自动接回。`/channel disconnect` 同时停止当前连接和之后的自动接回，成员和待处理消息均保留。使用 `--no-session` 的临时会话没有持久绑定。
 
-连接后状态栏显示 `通信：已连接`，可使用 `/channel status` 查看状态。新加入的消息至多等待约 10 秒的检查周期，并等待 Pi 当前任务结束后交付。心跳或队列错误会显示在 Pi UI 和扩展错误记录中。未调用结果工具的请求保持未完成，不会自动伪造成功。
+从旧版升级时，先完整退出 Pi 进程并打开原会话，从而加载新版模块。以前接入过、尚无保存绑定的会话，需要用原项目路径成功接入一次。
+
+连接后 `AC` 状态指示会高亮。空闲时显示通信目录名，处理时显示消息 ID 前 8 位，重投显示 `AC · wait`，异常队列显示红色 `AC · err`。可使用 `/channel status` 查看完整状态。新加入的消息至多等待约 10 秒的检查周期，并等待 Pi 当前任务结束后交付。Pi 已空闲但未提交回复或确认时，下次检查将记录 `PI_RUN_UNCONFIRMED`，按队列退避策略重投，达到次数上限时进入异常队列。可能已执行的操作不会被撤销，重投时应按消息 ID 避免重复副作用。
 
 Pi 获得以下工具：
 
@@ -49,8 +99,37 @@ Pi 获得以下工具：
 | `agent_channel_ack` | 完成 `notice` 或 `reply` 的消费；不代表已读或业务结果 |
 | `agent_channel_members` | 查询同一项目的成员及其成员 ID |
 | `agent_channel_send` | 用 `toMemberId` 精确发送 `request` 或 `notice`；省略目标时发给项目唯一 leader |
+| `agent_channel_worker_connection` | 当前 Leader 诊断、释放旧端点或请求 Pi Worker 正常断开 |
 
 消息以自定义 Agent 消息进入上下文，带来源和角色边界，不模拟人类输入，不执行 slash command。执行协作请求时仍须遵守当前项目规则和用户授权。Pi 工具与凭据的权限由运行环境管理。
+
+### 验收本机 Pi 运行时
+
+仓库提供真实 Pi RPC 进程的隔离往返验收。它创建临时项目、临时 Pi 配置和本机 loopback 模型服务，不读取用户的 Pi 配置、不调用外部模型，也不连接任何现有项目。本机需已安装 Pi 1.5.0；将示例值换成该版本 `dist/bundle/cli.js` 的实际路径：
+
+```powershell
+$env:AGENT_CHANNEL_TEST_PI_CLI = 'C:\path\to\pi-coding-agent\dist\bundle\cli.js'
+npm run test:pi-runtime
+```
+
+测试会启动两个独立 Pi 进程，分别位于不同工作目录，并显式连接同一个独立通信目录；随后验证 leader 派发、worker 空闲时自动收件、已读标记、关联回复、leader 收件确认及断开。测试完成后会关闭进程并删除自己的临时目录。它覆盖真实扩展加载、Pi RPC、显式路径解析、工具调用和本地消息队列，但不等同于完整终端 UI 的人工验收。
+
+Pi 到托管 Codex worker 的跨 harness 往返也可单独验收。除 Pi CLI 路径外，还需指定本机 `codex.exe`：
+
+```powershell
+$env:AGENT_CHANNEL_TEST_CODEX_BIN = 'C:\path\to\codex.exe'
+npm run test:pi-codex-runtime
+```
+
+该测试在隔离项目中创建一个托管 Codex thread，由真实 Pi RPC leader 派发任务，核对 Codex Supervisor 的自动领取、关联回复，以及 Pi leader 的自动收件和确认。两个模型 endpoint 都是本机 loopback fixture，不读取用户配置、不访问外部服务。
+
+Codex 担任项目 leader 时，可单独验收一个 Codex leader、一个 Codex worker 和两个 Pi worker 的队列拓扑：
+
+```powershell
+npm run test:codex-leader-runtime
+```
+
+测试创建两个受托管 Codex thread 和两个真实 Pi RPC session，核对 Pi workers→Codex leader 汇报、leader member→Codex worker 派发，以及各自的已读、关联回复和 ACK。它不验证人工操作 Codex Desktop leader 的 Skill/CLI 交互；该路径是显式、有人值守的收件，不提供空闲唤醒。
 
 ## Codex 收发
 
@@ -78,7 +157,9 @@ cp -R "$repo_root/skills/agent-channel/." "$destination/"
 
 将示例路径换成 checkout 的实际位置。升级时重跑对应复制命令；之后新开 Codex session，再按下面的显式 `connect` 流程接入。
 
-在**要接入的 Codex 会话**里选中 `$agent-channel`，输入 `connect 项目=<项目绝对路径> 角色=worker 显示名=<当前会话显示名> 模型=<当前模型标识>`。只有要担当唯一 leader 的那个会话才用 `角色=leader`。接入后可用 `$agent-channel status 项目=<同一绝对路径>` 或 `$agent-channel receive 项目=<同一绝对路径>`。Skill 不会自动触发，不接管其他 Codex 会话；`/channel` 是 Pi 扩展的命令。运行时提供 `CODEX_THREAD_ID` 时，Skill 用它与已有成员对齐；不把聊天标题当作身份。
+在**要接入的 Codex 会话**里选中 `$agent-channel`，输入 `connect 项目=<项目绝对路径> 角色=worker 显示名=<当前会话显示名> 模型=<当前模型标识>`。只有要担当唯一 leader 的那个会话才用 `角色=leader`。接入后可用 `$agent-channel status 项目=<同一绝对路径>` 或 `$agent-channel receive 项目=<同一绝对路径>`。Codex 的调用前缀是 `$agent-channel`；`/channel` 是 Pi 扩展命令。Skill 不会自动触发，不接管其他 Codex 会话。运行时提供 `CODEX_THREAD_ID` 时，Skill 用它与已有成员对齐；不把聊天标题当作身份。
+
+`$agent-channel receive` 先恢复当前 owner 尚未完成的领取；没有时最多等待 30 秒。收到消息后会标记已读并按类型处理：request 完成后关联 reply，reply/notice 消费后 ack；超时则报告当前无消息。它只在当前桌面会话的活动轮次运行，不能唤醒空闲会话或在轮次结束后后台收件。需要收件时，在该 Codex 会话的活动轮次显式调用 `$agent-channel receive 项目=<项目绝对路径>`；Pi 会话仍使用 `/channel`。
 
 也可以直接使用 CLI。每个会话用自己的稳定 session ID 和 owner。普通通信命令可以从任意工作目录运行，同一份 CLI 可用 `--project-root` 分别指向不同项目：
 
@@ -118,7 +199,7 @@ node $cli disconnect --project-root $projectRoot --owner $channelOwner
 
 Agent Channel 的收件箱在项目本地 SQLite 中，通过本节的 CLI 访问。所有通信 CLI 命令都必须显式传 `--project-root`，并先执行 `status` 确认 `result.root`，再用 `inbox --session <memberId>` 查看目标收件箱。
 
-未开启托管的 Codex 桌面会话需要在接收方自己的活动轮次执行 `receive` 或 `wait`。`register` 仅建立收件地址，`send` 成功只证明消息已持久化，`inbox` 只查看。若消息为 `pending` 且 `attempts=0`，尚未领取，请先检查收件方是否已连接并主动收件；不要用新幂等键重发。其他 harness 的原生跨聊天发送不会替代本地队列中的领取、已读或关联回复。
+使用显式 Skill 或 CLI 时，接收方在自己的活动轮次执行 `receive` 或 `wait`。已由 Windows Desktop 插件接入且项目为 Active 的会话可由插件自动投递。`register` 建立收件地址，`send` 把消息持久化。若消息为 `pending` 且 `attempts=0`，先检查接收方的连接和交付方式，并保留原幂等键。
 
 ## Codex Supervisor 与 leader 纠偏
 
@@ -154,13 +235,13 @@ node $cli correct --project-root $projectRoot --owner $channelOwner --to-session
 - 本地 App Server 可能在上一轮模型请求失败后保留 `systemError`。Supervisor 先回写这次失败，之后允许在同一会话执行下一条排队任务。仍有活动 turn 或启动结果未知时，继续等待该运行记录核实。
 - 遇到遗留控制权，先核实 **Supervisor 与其 App Server 均已退出**，查 `managed-status` 的 controller，再用 `managed-release --project-root $projectRoot --controller <ID>`。旧 PID 仍存在时拒绝释放。`managed-abandon --project-root $projectRoot --id <消息ID>` 只适用于无法绑定 turn 的未知启动；核实宿主已退出后由管理员决定。原请求会留下阻塞结果，不重跑，也不伪造停止回执。已绑定但无法核实终态的 turn 保留等待，不自动放行纠偏。
 - 切回手动消费：待活动 turn 和优先纠偏处理完毕，再运行 `manage-codex --project-root $projectRoot --session $memberId --mode disable`。启用托管期间手动 `receive` 被拒绝，但同一成员可连接 CLI 发送和发布消息。
-- 本版首次写入会迁移到 SQLite schema v4。升级前先停止旧消费者并备份项目队列，一起换用新版 Pi 运行文件、Codex Skill 和 CLI；旧版写入端打不开 v4。观察台可只读查看 v3 和 v4。
+- 本版首次写入会将旧队列升级到 SQLite schema v5。升级前停止旧消费者并做一致性备份，让 Pi、Codex 插件及 CLI 一起切换。观察台可只读查看 v3 至 v5。
 
 原生宿主的回归测试使用临时 Codex home 和回环 HTTP 模型替身。将 `AGENT_CHANNEL_TEST_CODEX_BIN` 设为 `codex.exe` 绝对路径后运行 `node --test test/codex-host.test.mjs`，可验证原生 App Server 的同一 thread 恢复与纠偏，以及和 Pi adapter fixture 的双向请求、回复与确认。Pi API fixture 测试不替代真实 Pi session 验收。未指定二进制时跳过原生用例。
 
 ## 本机只读观察台
 
-从工具所在的 hub 启动观察台。它只显示显式注册的项目，工具所在目录不会自动成为项目。`project-add` 为没有数据库的项目初始化队列；已有 v3 / v4 只读核验，不替用户迁移。注册表保存在 hub 的 `.agent-channel/dashboard-projects.json`，移除项目只移除注册，不删除通信数据。
+从工具所在的 hub 启动观察台。它只显示显式注册的项目，工具所在目录不会自动成为项目。`project-add` 为没有数据库的项目初始化队列，已有 v3 至 v5 只读核验。注册表保存在 hub 的 `.agent-channel/dashboard-projects.json`，移除项目只移除注册，通信数据仍保留。
 
 ```powershell
 # 在目标项目根目录执行一次，注册并按需初始化队列
@@ -212,11 +293,11 @@ request ──reply_to── reply（completed / blocked / failed）
 - 手动路径通过 `read` 写入 `read_at`；托管路径在宿主完成该消息的 turn 后记录已读。`acked_at` 只表示消费确认；手动 ack 不推断已读。离线登记成员也有独立队列项，重连后可领取。
 - 旧版本若已用 `reply:` 普通键占用内部键，或留下已确认但无回复的请求，不会自动迁移；核实后使用新幂等键重新发起任务，保留历史记录。
 - 每端同时仅有一条处理中消息。领取生成新租约 token；过期 token、过期 owner 都不能续租、确认或提交结果。
-- 租约 120 秒，Pi 每 10 秒续租；每次领取总处理时间最多 30 分钟。崩溃、退出或重载后可重投；最多 5 次尝试，退避为 1、2、4、8 秒，达到上限进入 `dead`。消息整体 24 小时过期。
+- 租约 120 秒，Pi 处理期间每 10 秒续租；每次领取总处理时间最多 30 分钟。崩溃、退出或重载后可重投；最多 5 次尝试，退避为 1、2、4、8 秒，达到上限进入 `dead`。消息整体 24 小时过期。
 - Pi 续租发现已过期时，保留已确认的会话连接，等当前轮次空闲后按队列策略重新领取。旧租约失效后禁止凭它提交结果。
 - 超时状态在下一次 `receive` 或 Supervisor 调度时结算；查看状态不会改变队列。活动托管 turn 不因消息过期而自动重跑。
 - 语义是至少一次交付。注入 Pi 和数据库不是同一事务，崩溃窗口可能重复交付。需要副作用的业务操作仍必须自带幂等机制。
-- 正常关闭与 `/reload` 释放端点和租约。异常退出后靠过期恢复，不通过扫描进程或篡改会话日志恢复。
+- Pi 正常关闭与 `/reload` 释放端点和租约。异常退出时，恢复方只有在确认持有对应端点的旧本机进程已退出后才立即接回。无法确认时等待心跳过期，`/channel status` 显示 `reconnecting`。
 - `reply` 不允许再次 `reply`，扩展收到 `reply/notice` 只确认，避免自动回声。主动新请求应有明确任务边界和新幂等键，不自动互相续派任务。
 
 ## 检查与故障处理
@@ -230,9 +311,9 @@ node cli.mjs events --project-root $projectRoot --limit 50
 
 | 错误/现象 | 处理 |
 | --- | --- |
-| `ENDPOINT_BUSY` | 在原会话执行 `/channel disconnect`，或等待心跳过期；不抢占正常运行的消费者 |
+| `ENDPOINT_BUSY` / `reconnecting` | Pi 正在等待旧连接释放，期间会自动重试。若另一个终端仍打开同一 session，在那个终端执行 `/channel disconnect` 或正常退出。当前终端的 `/channel disconnect` 可取消等待 |
 | `OWNER_FENCED` | 停止使用旧 owner，确认当前任务归属后重新连接 |
-| `LEASE_FENCED` | 原结果不得直接确认；检查是否已重投或处理，通过新领取继续 |
+| `LEASE_FENCED` | 原结果不得直接确认；先检查结构化 `error.details.failureReasons` 和消息状态，核实是否已重投或由新 owner 接管，再决定后续操作；不要盲目重发 |
 | `disconnected`、`lastError: null` | 还未显式接入。在目标 Pi 会话执行 `/channel connect worker` 并核对显示的项目路径 |
 | `UNTRUSTED_PROJECT` / `PROJECT_MISMATCH` | 用 `/channel status` 查看 `lastError` 和 `workspace`，确认项目受信任且当前目录正确后重新连接 |
 | `/channel` 未出现或仍显示旧版 `status: null` | 确认项目只有新版入口；`/reload` 后仍无变化时，退出 Pi 进程、恢复原会话，再运行 `/channel connect` |
@@ -243,8 +324,8 @@ node cli.mjs events --project-root $projectRoot --limit 50
 
 数据库包含消息正文，属于本地协作数据。审计事件只含标识、时间、次数和原因。不会自动删除历史；需要清理或搬迁时由维护者协调停用两端并备份数据库及 WAL/SHM，不能只复制一个正在写入的 SQLite 文件。
 
-修改通道代码或 `config.json` 后，两端使用同一版本；运行中的 Pi 曾出现两次 `/reload` 后代码修复仍未生效，需正常退出 Pi 进程、恢复原会话，并以实际行为验证新版本。根因尚未确认。数据库 schema 版本较新时旧工具拒绝打开。运行测试使用系统临时目录中的隔离数据库并自动清理，不读写真实通道。
+升级通道代码或 `config.json` 后，两端使用同一版本。如果 `/reload` 后 Pi 仍使用旧模块，正常退出 Pi 并恢复原会话。测试使用会自动清理的隔离数据库。
 
 ## 测试边界
 
-`npm test` 覆盖真实 SQLite、Codex CLI 跨进程收发与项目隔离、并发 schema 迁移、8 进程竞争、异常进程退出、事务回滚、幂等任务链、多 worker 收件箱隔离、leader 交接、离线公告回执、续租和 Pi adapter fixture。它不能替代运行中 Pi session 的真实往返。项目试用见[四向验收](docs/acceptance.md)，当前进度见 [`docs/STATUS.md`](docs/STATUS.md)，架构决策见 [`docs/architecture.md`](docs/architecture.md)。
+`npm test` 覆盖真实 SQLite、Codex CLI 跨进程收发与项目隔离、并发 schema 迁移、8 进程竞争、异常进程退出、事务回滚、幂等任务链、多 worker 收件箱隔离、leader 交接、离线公告回执、续租、Pi adapter fixture，以及可选的 Pi RPC 和 Pi→Codex managed runtime 往返。两个运行时测试使用 loopback 模型和临时项目，不替代真实模型/provider 或交互式 Pi TUI 验收。项目试用见[四向验收](docs/acceptance.md)，当前进度见 [`docs/STATUS.md`](docs/STATUS.md)，架构决策见 [`docs/architecture.md`](docs/architecture.md)。

@@ -1,15 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { stripVTControlCharacters } from 'node:util';
 import { Channel, POLICY } from '../channel.mjs';
 import { installPiAdapter } from '../pi-adapter.mjs';
+import { createPiIndicator } from '../pi-indicator.mjs';
 
 const Type = { Object: value => value, String: () => ({}), Literal: value => value, Union: value => value, Optional: value => value };
 function fixture(t, { withCodex = true } = {}) {
   const base = mkdtempSync(join(tmpdir(), 'agent-channel-pi-test-'));
-  const projectRoot = join(base, 'project');
+  const projectRoot = join(base, 'project root');
   const otherRoot = join(base, 'other-project');
   mkdirSync(projectRoot);
   mkdirSync(otherRoot);
@@ -19,8 +21,8 @@ function fixture(t, { withCodex = true } = {}) {
   const codex = withCodex ? channel.connect({ provider: 'codex', role: 'leader', sessionId: 'test-codex',
     sessionName: 'Leader', model: 'openai/gpt-test' }).owner : null;
   const sessions = [];
-  const newPi = id => {
-    const session = piSession(projectRoot, id, open);
+  const newPi = (id, cwd = projectRoot) => {
+    const session = piSession(projectRoot, id, open, cwd);
     sessions.push(session);
     return session;
   };
@@ -34,10 +36,10 @@ function fixture(t, { withCodex = true } = {}) {
     newPi, advance: ms => { now += ms; } };
 }
 
-function piSession(projectRoot, sessionId, open) {
+function piSession(projectRoot, sessionId, open, initialCwd = projectRoot) {
   const events = new Map(), tools = new Map(), commands = new Map();
   const notifications = [], injected = [], entries = [], statuses = [], confirmations = [];
-  let idle = true, trusted = true, sessionName, cwd = projectRoot;
+  let idle = true, trusted = true, sessionName, cwd = initialCwd;
   let confirmed = true, activeTimer;
   const pi = {
     on: (name, fn) => events.set(name, fn),
@@ -49,12 +51,13 @@ function piSession(projectRoot, sessionId, open) {
   const ctx = {
     sessionManager: {
       getSessionId: () => sessionId, getSessionName: () => sessionName, getCwd: () => cwd,
+      getSessionFile: () => join(dirname(projectRoot), `${sessionId}.jsonl`),
     },
     model: { provider: 'anthropic', id: 'claude-test' },
     isProjectTrusted: () => trusted, isIdle: () => idle, hasPendingMessages: () => false,
     ui: {
       notify: (...value) => notifications.push(value),
-      setStatus: (...value) => statuses.push(value),
+      setWidget: (...value) => statuses.push(value),
       confirm: async (...value) => { confirmations.push(value); return typeof confirmed === 'function' ? confirmed() : confirmed; },
     },
   };
@@ -67,7 +70,9 @@ function piSession(projectRoot, sessionId, open) {
     start: () => events.get('session_start')({ reason: 'reload' }, ctx),
     shutdown: () => events.get('session_shutdown')({ reason: 'reload' }, ctx),
     command: args => commands.get('channel').handler(args, ctx),
-    connect: role => commands.get('channel').handler(`connect ${role}`, ctx),
+    connect: (role = '', projectPath) => commands.get('channel').handler(
+      `connect${role ? ` ${role}` : ''}${projectPath === undefined ? '' : ` --project "${projectPath}"`}`, ctx),
+    connectArgs: args => commands.get('channel').handler(`connect ${args}`, ctx),
     tick: () => activeTimer?.(),
     setIdle: value => { idle = value; },
     setTrusted: value => { trusted = value; },
@@ -78,6 +83,100 @@ function piSession(projectRoot, sessionId, open) {
 }
 const request = key => ({ to: 'pi', kind: 'request', key, subject: '测试请求', body: '只读检查并报告' });
 const lastNotification = f => f.notifications.at(-1)?.[0] ?? '';
+const lastStatus = f => {
+  const [, widget] = f.statuses.at(-1) ?? [];
+  if (!widget) return null;
+  return widget({}, {
+    style: (text, style) => `<${style.fg}${style.bold ? ':bold' : ''}>${text}</${style.fg}>`,
+  }).render(120)[0];
+};
+
+test('Zentui 的 AC 右对齐，保留模型、编辑内容和 Vim 模式', () => {
+  const factoryKey = Symbol.for('pi-zentui.editor-factory');
+  const mark = '\x1b[28m\x1b[28m';
+  const model = `│ ${mark}gpt-6.2-sol  OpenAI  medium`;
+  const draft = 'draft with medium';
+  const original = Object.assign(() => ({ render: () => [draft, `${model}${' '.repeat(20)}NORMAL`] }), { [factoryKey]: true });
+  let factory = original, widget, renderRequests = 0;
+  const ui = {
+    getEditorComponent: () => factory,
+    setEditorComponent: next => { factory = next; },
+    setWidget: (_key, next) => { widget = next; },
+    theme: { style: (label, { bold }) => bold ? `\x1b[1m${label}\x1b[22m` : label },
+  };
+  const width = value => stripVTControlCharacters(value).length;
+  const indicator = createPiIndicator(width);
+  indicator.set(ui, { fg: 'accent', bold: true, detail: 'demo' });
+  const editor = factory({ requestRender: () => renderRequests++ });
+  const before = editor.render(80);
+  assert.equal(widget, undefined);
+  assert.equal(before[0], draft);
+  assert.match(before[1], /medium {3,}NORMAL  \x1b\[1mAC\x1b\[22m · demo $/);
+  assert.equal(width(before[1]), 80);
+  const narrow = width(model) + width('  NORMAL  AC ');
+  assert.match(editor.render(narrow)[1], /NORMAL  \x1b\[1mAC\x1b\[22m $/);
+  indicator.set(ui, { fg: 'warning', text: 'wait' });
+  assert.match(editor.render(80)[1], /medium {3,}NORMAL  AC · wait $/);
+  assert.equal(renderRequests, 1);
+  indicator.clear();
+  assert.equal(factory, original);
+});
+
+test('主题状态小组件使用紧凑 AC 标记表达连接、处理和错误状态', async t => {
+  const f = fixture(t);
+  f.start();
+  assert.equal(lastStatus(f), '<dim>AC</dim>');
+  assert.deepEqual(f.statuses.at(-1)[2], { placement: 'belowEditor' });
+
+  await f.connect('worker');
+  assert.equal(lastStatus(f), '<accent:bold>AC</accent><text> · project root</text>');
+  const sent = f.channel.send(f.codex, request('status-processing'));
+  f.tick();
+  assert.equal(lastStatus(f), `<accent:bold>AC · ${sent.id.slice(0, 8)}</accent>`);
+
+  await f.tools.get('agent_channel_reply').execute('status-reply', {
+    id: sent.id, outcome: 'completed', body: '完成',
+  });
+  assert.equal(lastStatus(f), '<accent:bold>AC</accent><text> · project root</text>');
+
+  await f.command('disconnect');
+  assert.equal(lastStatus(f), '<dim>AC · dis</dim>');
+  await f.connectArgs('leader --project relative-path');
+  assert.equal(lastStatus(f), '<error>AC</error>');
+});
+
+test('主题状态小组件区分等待重投、异常队列和租约过期', async t => {
+  const f = fixture(t);
+  f.start();
+  await f.connect('worker');
+  const sent = f.channel.send(f.codex, request('status-retry'));
+  f.tick();
+  f.setIdle(false);
+  f.tick();
+  f.setIdle(true);
+  f.tick();
+  assert.equal(lastStatus(f), '<warning>AC · wait</warning>');
+
+  for (let attempt = 2; attempt <= POLICY.maxAttempts; attempt++) {
+    f.tick();
+    f.setIdle(false);
+    f.tick();
+    f.setIdle(true);
+    f.tick();
+  }
+  assert.equal(f.channel.get(sent.id).status, 'dead');
+  assert.equal(lastStatus(f), '<error:bold>AC · err</error>');
+
+  const leaseCase = fixture(t);
+  leaseCase.start();
+  await leaseCase.connect('worker');
+  leaseCase.channel.send(leaseCase.codex, request('status-expired'));
+  leaseCase.tick();
+  leaseCase.setIdle(false);
+  leaseCase.advance(POLICY.leaseMs);
+  leaseCase.tick();
+  assert.equal(lastStatus(leaseCase), '<warning>AC · re</warning>');
+});
 
 test('扩展加载和 reload 不自动登记；显式 connect 确认当前项目后才开始收件', async t => {
   const f = fixture(t);
@@ -92,6 +191,7 @@ test('扩展加载和 reload 不自动登记；显式 connect 确认当前项目
   assert.equal(initialStatus.sessionName, null);
   assert.equal(initialStatus.lastError, null);
   assert.equal(initialStatus.projectRoot, null);
+  assert.equal(initialStatus.projectRootSource, null);
 
   await f.connect('worker');
   assert.equal(f.channel.status().members.find(member => member.provider === 'pi').session_name, 'Pi test-pi');
@@ -100,11 +200,96 @@ test('扩展加载和 reload 不自动登记；显式 connect 确认当前项目
   assert.equal(f.confirmations.length, 1);
   assert.match(f.confirmations[0][1], /worker/);
   assert.ok(f.confirmations[0][1].includes(f.projectRoot));
+  await f.command('status');
+  const connectedStatus = JSON.parse(lastNotification(f));
+  assert.equal(connectedStatus.projectRootSource, 'cwd');
+  assert.equal(connectedStatus.workspaceCwd, f.projectRoot);
+  assert.equal(connectedStatus.connectedCwd, f.projectRoot);
   assert.equal(f.injected.length, 1);
   assert.equal(f.injected[0][0].customType, 'agent-channel-message');
   assert.match(f.injected[0][0].content, /不代表新增的人类授权/);
   assert.equal(f.injected[0][1].deliverAs, 'followUp');
   assert.equal(f.injected[0][1].triggerTurn, true);
+});
+
+test('不同工作目录的 Pi session 显式加入同一通信根并完成请求回复', async t => {
+  const f = fixture(t);
+  f.start();
+  const worker = f.newPi('cross-directory-worker', f.otherRoot);
+  worker.start();
+
+  await worker.connectArgs(`--project "${f.projectRoot}"`);
+
+  await worker.command('status');
+  const status = JSON.parse(lastNotification(worker));
+  assert.equal(status.state, 'connected');
+  assert.equal(status.role, 'worker');
+  assert.equal(status.projectRoot, f.projectRoot);
+  assert.equal(status.projectRootSource, 'explicit');
+  assert.equal(status.workspaceCwd, f.otherRoot);
+  assert.equal(status.connectedCwd, f.otherRoot);
+  assert.match(worker.confirmations[0][1], /项目来源：显式指定/);
+  assert.match(worker.confirmations[0][1], new RegExp(`会话工作目录：${f.otherRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}（与通信项目不同）`));
+
+  const sent = f.channel.send(f.codex, { ...request('cross-directory-roundtrip'), to: 'pi' });
+  worker.tick();
+  const delivered = worker.injected[0][0].details.id;
+  assert.equal(delivered, sent.id);
+  await worker.tools.get('agent_channel_reply').execute('reply-cross-directory', {
+    id: sent.id, outcome: 'completed', body: '已从不同工作目录收到并回复',
+  });
+  const leader = f.channel.status().leader;
+  const reply = f.channel.inbox(leader.id).find(item => item.reply_to === sent.id);
+  assert.ok(reply);
+  assert.equal(reply.reply_to, sent.id);
+  assert.equal(reply.body, '已从不同工作目录收到并回复');
+});
+
+test('显式项目路径必须是已有绝对目录且失败时不创建队列', async t => {
+  const f = fixture(t);
+  f.start();
+
+  await f.connect('worker', 'relative-project');
+  assert.match(lastNotification(f), /INVALID_INPUT/);
+  assert.equal(existsSync(join(f.otherRoot, '.agent-channel')), false);
+  assert.equal(f.channel.status().members.some(member => member.provider === 'pi'), false);
+
+  await f.connect('worker', join(f.otherRoot, 'missing project'));
+  assert.match(lastNotification(f), /PROJECT_ROOT_NOT_FOUND/);
+  assert.equal(existsSync(join(f.otherRoot, '.agent-channel')), false);
+  assert.equal(f.channel.status().members.some(member => member.provider === 'pi'), false);
+});
+
+test('显式连接后工作目录变化会释放端点并报告 PROJECT_MISMATCH', async t => {
+  const f = fixture(t);
+  f.start();
+  const worker = f.newPi('cwd-change-worker', f.otherRoot);
+  worker.start();
+  await worker.connect('worker', f.projectRoot);
+  assert.equal(f.channel.status().members.find(member => member.session_id === 'cwd-change-worker').released, 0);
+
+  worker.setCwd(f.projectRoot);
+  worker.tick();
+  await worker.command('status');
+  const status = JSON.parse(lastNotification(worker));
+  assert.equal(status.connected, false);
+  assert.equal(status.lastError.code, 'PROJECT_MISMATCH');
+  assert.equal(f.channel.status().members.find(member => member.session_id === 'cwd-change-worker').released, 1);
+});
+
+test('确认期间通信根目录消失时拒绝接入', async t => {
+  const f = fixture(t);
+  f.start();
+  f.setConfirmed(() => {
+    rmSync(f.otherRoot, { recursive: true, force: true });
+    return true;
+  });
+
+  await f.connect('worker', f.otherRoot);
+
+  assert.match(lastNotification(f), /PROJECT_MISMATCH/);
+  assert.equal(existsSync(join(f.otherRoot, '.agent-channel')), false);
+  assert.equal(f.channel.status().members.some(member => member.provider === 'pi'), false);
 });
 
 test('当前项目未信任、项目选择不匹配和用户取消均不登记 Pi session', async t => {
@@ -130,7 +315,7 @@ test('当前项目未信任、项目选择不匹配和用户取消均不登记 P
   assert.match(lastNotification(f), /已取消连接/);
 });
 
-test('连接后消息可读、可回复；reload 会释放连接且不会自动重连', async t => {
+test('同一 Pi session 的 reload 会先释放端点，再按原绑定接回', async t => {
   const f = fixture(t);
   f.start();
   f.setName('Review Worker');
@@ -151,10 +336,102 @@ test('连接后消息可读、可回复；reload 会释放连接且不会自动�
 
   f.shutdown();
   assert.equal(f.channel.status().members.find(member => member.provider === 'pi').released, 1);
+  const restored = f.newPi('test-pi');
+  restored.start();
+  await restored.command('status');
+  assert.equal(JSON.parse(lastNotification(restored)).connected, true);
+  assert.equal(restored.confirmations.length, 0);
+  await restored.command('disconnect');
+  const optedOut = f.newPi('test-pi');
+  optedOut.start();
+  await optedOut.command('status');
+  assert.equal(JSON.parse(lastNotification(optedOut)).connected, false);
+});
+
+test('重复恢复同一 Pi session 会等待旧端点释放，不抢占仍在运行的消费者', async t => {
+  const f = fixture(t);
   f.start();
-  assert.equal(f.channel.status().members.find(member => member.provider === 'pi').released, 1);
-  await f.command('status');
-  assert.equal(JSON.parse(lastNotification(f)).connected, false);
+  await f.connect('worker', f.projectRoot);
+  const restored = f.newPi('test-pi');
+  restored.start();
+  await restored.command('status');
+  const waiting = JSON.parse(lastNotification(restored));
+  assert.equal(waiting.state, 'reconnecting');
+  assert.equal(lastStatus(restored), '<warning>AC · wait!</warning>');
+  assert.equal(waiting.projectRoot, f.projectRoot);
+  await assert.rejects(restored.tools.get('agent_channel_members').execute(), { code: 'RECONNECTING' });
+  f.tick();
+  restored.tick();
+  assert.equal(f.channel.events().filter(event => event.type === 'connected' && event.actor === 'pi').length, 1);
+  f.shutdown();
+  restored.tick();
+  await restored.command('status');
+  assert.equal(JSON.parse(lastNotification(restored)).connected, true);
+});
+
+test('Leader 请求正常断开时，Pi Worker 继续当前轮次和回执，保留下一条消息', async t => {
+  const f = fixture(t, { withCodex: false });
+  const worker = f.newPi('draining-worker');
+  f.start();
+  worker.start();
+  await f.connect('leader');
+  await worker.connect('worker');
+  const roster = await f.tools.get('agent_channel_members').execute();
+  const memberId = roster.details.find(row => row.session_id === 'draining-worker').id;
+  const send = f.tools.get('agent_channel_send');
+  const work = await send.execute('first', { ...request('first'), toMemberId: memberId });
+  worker.tick();
+  worker.setIdle(false);
+  worker.tick();
+  const next = await send.execute('next', { ...request('next'), toMemberId: memberId });
+  const manage = f.tools.get('agent_channel_worker_connection');
+  const report = await manage.execute('diagnose', { action: 'diagnose', memberId });
+  const { connectionId, processState, busy, inflight } = report.details;
+  assert.deepEqual({ processState, busy, inflight }, { processState: 'alive', busy: true, inflight: 1 });
+  await assert.rejects(manage.execute('release', { action: 'release', memberId, connectionId, reason: 'active' }),
+    { code: 'WORKER_EXIT_NOT_CONFIRMED' });
+  const params = { action: 'request-disconnect', memberId, connectionId, reason: '轮次后让出连接' };
+  await manage.execute('request', params);
+  await manage.execute('retry', params);
+  worker.tick();
+  assert.equal(f.channel.get(work.details.id).status, 'inflight');
+  const read = await worker.tools.get('agent_channel_read').execute('read', { id: work.details.id });
+  assert.ok(read.details.read_at);
+  const reply = await worker.tools.get('agent_channel_reply').execute('reply', {
+    id: work.details.id, outcome: 'completed', body: '完成当前任务',
+  });
+  worker.tick();
+  assert.equal(f.channel.status().members.find(row => row.id === memberId).released, 0);
+  worker.setIdle(true);
+  worker.tick();
+  assert.equal(f.channel.status().members.find(row => row.id === memberId).released, 1);
+  assert.equal(f.channel.get(work.details.id).status, 'acked');
+  assert.equal(f.channel.get(reply.details.id).reply_to, work.details.id);
+  assert.equal(f.channel.get(next.details.id).attempts, 0);
+  assert.equal(f.channel.get(next.details.id).status, 'pending');
+  const audit = f.channel.events().filter(event => event.type.startsWith('worker_disconnect'));
+  assert.deepEqual(audit.map(event => event.type), ['worker_disconnected_gracefully', 'worker_disconnect_requested']);
+  assert.notEqual(audit[0].actor_member_id, audit[1].actor_member_id);
+  const restored = f.newPi('draining-worker');
+  restored.start();
+  assert.equal(restored.injected[0][0].details.id, next.details.id);
+  await assert.rejects(manage.execute('stale', params), { code: 'WORKER_CONNECTION_CHANGED' });
+});
+
+test('自动恢复会阻止工作区漂移及重新登记已移除 Worker', async t => {
+  const f = fixture(t);
+  f.start();
+  await f.connect('worker', f.projectRoot);
+  f.shutdown();
+  const moved = f.newPi('test-pi', f.otherRoot);
+  moved.start();
+  assert.match(lastNotification(moved), /PROJECT_MISMATCH/);
+  const worker = f.channel.status().members.find(member => member.provider === 'pi');
+  f.channel.unregisterSession(worker.id);
+  const restored = f.newPi('test-pi');
+  restored.start();
+  assert.match(lastNotification(restored), /SESSION_NOT_FOUND/);
+  assert.ok(f.channel.status().members.every(member => member.provider !== 'pi'));
 });
 
 test('Pi 忙时不插队；notice 需要已读和消费确认，request 不能用 ack 冒充结果', async t => {
@@ -235,6 +512,24 @@ test('Pi 租约到期后保留连接，等当前轮次空闲再重新领取', as
     id: sent.id, body: '重新领取后处理完成', outcome: 'completed',
   });
   assert.equal(reply.reply_to, sent.id);
+});
+
+test('Pi 轮次结束却没有交回结果时，不再续租占住收件箱', async t => {
+  const f = fixture(t);
+  await f.connect('worker');
+  const sent = f.channel.send(f.codex, request('no-result'));
+  f.tick();
+  f.setIdle(false);
+  f.tick();
+  assert.equal(f.channel.get(sent.id).status, 'inflight');
+  f.setIdle(true);
+  f.tick();
+  assert.equal(f.channel.get(sent.id).status, 'pending');
+  assert.equal(f.channel.get(sent.id).last_error, 'PI_RUN_UNCONFIRMED');
+  assert.equal(f.channel.receive(f.codex), null);
+  f.tick();
+  assert.equal(f.injected.at(-1)[0].details.id, sent.id);
+  assert.equal(f.channel.get(sent.id).attempts, 2);
 });
 
 test('Pi 可主动发请求、发布公告并上报当前模型', async t => {

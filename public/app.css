@@ -299,7 +299,20 @@ body { min-width: 320px; }
 .section-label { margin: 4px 8px 8px; }
 .conversation-list, .member-list { display: flex; flex-direction: column; gap: 2px; }
 .nav-divider { margin: 22px 9px 7px; font-size: 10px; letter-spacing: 0; text-transform: uppercase; }
-.member-section-label { margin-top: 22px; }
+.member-heading { display: flex; align-items: center; justify-content: space-between; gap: 4px; margin-top: 14px; }
+.member-heading .member-section-label { margin: 4px 8px; }
+.archive-filter, .worker-actions button {
+  min-height: 32px; padding: 4px 8px; border: 1px solid transparent; border-radius: 4px;
+  background: transparent; color: var(--ink-soft); font: inherit; font-size: 12px; cursor: pointer;
+}
+.archive-filter[aria-pressed="true"], .archive-filter:hover, .worker-actions button:hover { background: var(--surface-soft); }
+.worker-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.worker-actions button { border-color: var(--line); }
+.worker-actions button:disabled { opacity: .6; cursor: default; }
+.worker-actions [data-worker-action="remove"] { color: var(--red); }
+#worker-controls { border-bottom: 1px solid var(--line); }
+#worker-controls p { margin: 8px 0; color: var(--ink-soft); font-size: 12px; line-height: 1.5; }
+#worker-controls p.error-copy { border: 1px solid var(--line); color: var(--red); }
 .member-browser { position: relative; }
 .member-scroll { display: none; }
 .nav-item {
@@ -442,7 +455,8 @@ body { min-width: 320px; }
   .conversation-list { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 3px; padding: 1px 0 5px; }
   .conversation-list .nav-item { min-width: 0; min-height: 40px; justify-items: center; padding: 5px 3px; text-align: center; }
   .conversation-list .nav-copy { justify-self: center; }
-  .member-section-label { margin: 4px 2px 5px; }
+  .member-heading { margin-top: 0; }
+  .member-heading .member-section-label { margin: 4px 2px 5px; }
   .member-browser { display: flex; align-items: stretch; gap: 6px; }
   .member-list { flex: 1; min-width: 0; flex-direction: row; gap: 6px; overflow-x: auto; padding: 1px 0 5px; scrollbar-width: thin; scroll-snap-type: x proximity; }
   .nav-item-has-avatar { min-width: 154px; min-height: 46px; grid-template-columns: 28px minmax(0, 1fr) auto; gap: 7px; }

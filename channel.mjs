@@ -11,7 +11,7 @@ const KINDS = ['request', 'reply', 'notice'];
 const OUTCOMES = ['completed', 'blocked', 'failed'];
 
 export class ChannelError extends Error {
-  constructor(code, message) { super(message); this.code = code; }
+  constructor(code, message, details) { super(message); this.code = code; this.details = details; }
 }
 function requireValue(ok, code, message) { if (!ok) throw new ChannelError(code, message); }
 function string(value, name, max = 200) {
@@ -25,6 +25,38 @@ function provider(value) {
   return value;
 }
 function digest(value) { return createHash('sha256').update(JSON.stringify(value)).digest('hex'); }
+export const ownerFingerprint = owner => digest(owner);
+
+function localProcessState(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return 'unknown';
+  try { process.kill(pid, 0); return 'alive'; }
+  catch (error) { return error.code === 'ESRCH' ? 'exited' : 'unknown'; }
+}
+
+function priorProcessExited(previous, owner) {
+  if (!previous || !owner || !Number.isSafeInteger(previous.pid) || previous.pid <= 0 ||
+      previous.pid === process.pid || previous.ownerFingerprint !== ownerFingerprint(owner)) return false;
+  return localProcessState(previous.pid) === 'exited';
+}
+function enableWal(db) {
+  const deadline = Date.now() + 5000;
+  const wait = new Int32Array(new SharedArrayBuffer(4));
+  let mode;
+  let lastError;
+  db.exec('PRAGMA busy_timeout=25;');
+  while (Date.now() < deadline) {
+    try {
+      mode = db.prepare('PRAGMA journal_mode=WAL').get().journal_mode;
+      if (mode === 'wal') break;
+    } catch (error) {
+      if (![5, 6].includes(error.errcode & 0xff)) throw error;
+      lastError = error;
+    }
+    Atomics.wait(wait, 0, 0, Math.min(25, deadline - Date.now()));
+  }
+  if (mode !== 'wal') throw lastError ?? new ChannelError('WAL_UNAVAILABLE', 'SQLite 无法切换到 WAL 日志模式');
+  db.exec('PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;');
+}
 function memberIdFor(providerName, sessionId) {
   return createHash('sha256').update(`${providerName}\0${sessionId}`).digest('hex').slice(0, 32);
 }
@@ -58,6 +90,19 @@ function migrateManaged(db) {
   `);
 }
 
+function migrateWorkerArchive(db) {
+  // A Pi process opened before migration can still have the old send implementation in memory.
+  db.exec(`
+    ALTER TABLE members ADD COLUMN archived_at INTEGER
+      CHECK(archived_at IS NULL OR (released=1 AND role='worker'));
+    CREATE TRIGGER active_message_members BEFORE INSERT ON messages
+      WHEN EXISTS (SELECT 1 FROM members
+        WHERE id IN (NEW.sender_member_id,NEW.recipient_member_id) AND archived_at IS NOT NULL)
+      BEGIN SELECT RAISE(ABORT, 'SESSION_ARCHIVED'); END;
+    PRAGMA user_version=5;
+  `);
+}
+
 // 同机、同一用户的协作协议。owner/lease token 用于隔离旧消费者，并非安全凭据。
 export class Channel {
   constructor(root = PROJECT_ROOT, { dbPath, clock = Date.now, policy = POLICY, readOnly = false } = {}) {
@@ -78,18 +123,18 @@ export class Channel {
       if (readOnly) {
         const databaseVersion = this.db.prepare('PRAGMA user_version').get().user_version;
         this.db.exec('PRAGMA query_only=ON;');
-        requireValue([3, 4].includes(databaseVersion), 'SCHEMA_VERSION', '观察台支持 schema v3 / v4；请先用当前 CLI 迁移旧项目');
+        requireValue([3, 4, 5].includes(databaseVersion), 'SCHEMA_VERSION', '观察台支持 schema v3 至 v5；请先用当前 CLI 迁移旧项目');
         this.schemaVersion = databaseVersion;
         const saved = this.db.prepare("SELECT value FROM meta WHERE key='root'").get();
         requireValue(saved?.value === this.root, 'PROJECT_MISMATCH', '运行数据库不属于此项目路径');
         return;
       }
-      this.db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;');
+      enableWal(this.db);
       this.db.exec('PRAGMA foreign_keys=OFF;');
       try {
         this.tx(() => {
         const version = this.db.prepare('PRAGMA user_version').get().user_version;
-        requireValue(version <= 4, 'SCHEMA_VERSION', '数据库版本较新，请使用匹配的工具');
+        requireValue(version <= 5, 'SCHEMA_VERSION', '数据库版本较新，请使用匹配的工具');
         if (version === 0) this.db.exec(`
           CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
           CREATE TABLE broadcasts (
@@ -138,10 +183,16 @@ export class Channel {
         `);
         if (version < 3) this.migrateV2ToV3();
         if (version < 4) migrateManaged(this.db);
-        this.schemaVersion = 4;
+        if (version < 5) migrateWorkerArchive(this.db);
+        this.schemaVersion = 5;
         const saved = this.db.prepare("SELECT value FROM meta WHERE key='root'").get();
         if (saved) requireValue(saved.value === this.root, 'PROJECT_MISMATCH', '运行数据库不属于此项目路径');
         else this.db.prepare('INSERT INTO meta VALUES (?, ?)').run('root', this.root);
+        this.db.exec(`CREATE TABLE IF NOT EXISTS worker_connection (
+          member_id TEXT PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,
+          connection_id TEXT NOT NULL, pid INTEGER NOT NULL,
+          checked_at INTEGER, busy INTEGER, requested_at INTEGER, requested_by TEXT, reason TEXT
+        )`);
         });
       } finally { this.db.exec('PRAGMA foreign_keys=ON;'); }
       requireValue(this.db.prepare('PRAGMA foreign_key_check').all().length === 0,
@@ -303,7 +354,8 @@ export class Channel {
     this.db.prepare('UPDATE members SET heartbeat_at=? WHERE owner=?').run(this.clock(), token);
     return endpoint;
   }
-  connect({ agent: legacyAgent, provider: providerValue, role, sessionId, sessionName, model = null }) {
+  connect({ agent: legacyAgent, provider: providerValue, role, sessionId, sessionName, model = null },
+    { existingOnly = false, previous, piRuntime = false } = {}) {
     const providerName = provider(providerValue ?? legacyAgent);
     string(sessionId, 'sessionId'); string(sessionName, 'sessionName');
     if (model !== null) string(model, 'model', 160);
@@ -312,8 +364,11 @@ export class Channel {
     return this.tx(() => {
       const now = this.clock();
       const old = this.db.prepare('SELECT * FROM members WHERE id=?').get(memberId);
+      requireValue(!existingOnly || old, 'SESSION_NOT_FOUND', '原成员已移除，请运行 /channel connect 显式接入');
+      requireValue(old?.archived_at == null, 'SESSION_ARCHIVED', '该 Worker 已归档，请先恢复再接入');
       const resolvedRole = role ?? old?.role ?? (legacyAgent === 'codex' ? 'leader' : 'worker');
-      requireValue(!old || old.released || now - old.heartbeat_at >= this.policy.endpointTtlMs,
+      requireValue(!old || old.released || now - old.heartbeat_at >= this.policy.endpointTtlMs ||
+        (providerName === 'pi' && priorProcessExited(previous, old.owner)),
         'ENDPOINT_BUSY', `${sessionName} 已有存活 session，禁止抢占；先由原消费者断开或等待心跳过期`);
       requireValue(!old || old.role === resolvedRole, 'ROLE_CHANGE_REQUIRED', 'session 角色已登记；请使用 set-role 显式调整');
       if (resolvedRole === 'leader') {
@@ -329,6 +384,10 @@ export class Channel {
         session_name=excluded.session_name,heartbeat_at=excluded.heartbeat_at,released=0,
         model=excluded.model,role=excluded.role`)
         .run(memberId, providerName, resolvedRole, sessionId, sessionName, owner, now, model, old?.created_at ?? now);
+      if (piRuntime && providerName === 'pi') {
+        this.db.prepare(`INSERT OR REPLACE INTO worker_connection (member_id,connection_id,pid) VALUES (?,?,?)`)
+          .run(memberId, ownerFingerprint(owner), process.pid);
+      }
       this.event('connected', null, providerName,
         { memberId, role: resolvedRole, sessionId, sessionName, model, replaced: Boolean(old) }, memberId);
       return { memberId, provider: providerName, role: resolvedRole, owner, sessionId, sessionName, model };
@@ -342,6 +401,7 @@ export class Channel {
     const id = memberIdFor(providerName, sessionId);
     return this.tx(() => {
       const old = this.db.prepare('SELECT * FROM members WHERE id=?').get(id);
+      requireValue(old?.archived_at == null, 'SESSION_ARCHIVED', '该 Worker 已归档，请先恢复再登记');
       requireValue(!old || old.role === role, 'ROLE_CHANGE_REQUIRED', 'session 角色已登记；请使用 set-role 显式调整');
       if (role === 'leader') {
         const leader = this.db.prepare("SELECT id FROM members WHERE role='leader'").get();
@@ -383,6 +443,7 @@ export class Channel {
       requireValue(matches.length <= 1, 'AMBIGUOUS_SESSION', 'session ID 对应多个 provider，请使用 memberId');
       const target = matches[0];
       requireValue(target, 'SESSION_NOT_FOUND', '未找到该 session');
+      requireValue(target.archived_at === null, 'SESSION_ARCHIVED', '该 Worker 已归档，请先恢复再调整角色');
       if (role === 'leader') {
         const current = this.db.prepare("SELECT * FROM members WHERE role='leader'").get();
         if (current && current.id !== target.id) {
@@ -394,6 +455,35 @@ export class Channel {
       this.db.prepare('UPDATE members SET role=? WHERE id=?').run(role, target.id);
       this.event('role_changed', null, target.provider, { memberId: target.id, role }, target.id);
       return { memberId: target.id, provider: target.provider, sessionId: target.session_id, role };
+    });
+  }
+  setWorkerArchived(memberId, archived) {
+    string(memberId, 'memberId');
+    return this.tx(() => {
+      const target = this.db.prepare('SELECT * FROM members WHERE id=?').get(memberId);
+      requireValue(target, 'SESSION_NOT_FOUND', '未找到该 Worker');
+      requireValue(target.role === 'worker', 'WORKER_REQUIRED', '请先交接 Leader 角色，再归档原会话');
+      if ((target.archived_at !== null) === archived) return { memberId, archivedAt: target.archived_at };
+      const now = this.clock();
+      if (archived) {
+        requireValue(target.released || now - target.heartbeat_at >= this.policy.endpointTtlMs,
+          'SESSION_ONLINE', 'Worker 仍在线，请先正常断开或等待心跳过期');
+        requireValue(!this.db.prepare('SELECT 1 FROM codex_managed WHERE member_id=?').get(memberId),
+          'MANAGED_RECEIVER', '请先停用该 Worker 的旧版 Codex 托管');
+        const counts = this.db.prepare(`SELECT status,count(*) AS count FROM messages
+          WHERE status IN ('pending','inflight') AND (recipient_member_id=? OR (sender_member_id=? AND kind='request'))
+          GROUP BY status`).all(memberId, memberId);
+        if (counts.length) {
+          const pending = counts.find(row => row.status === 'pending')?.count ?? 0;
+          const inflight = counts.find(row => row.status === 'inflight')?.count ?? 0;
+          throw new ChannelError('SESSION_HAS_OPEN_MESSAGES', `仍有 ${pending} 条待领取、${inflight} 条未确认消息，请先处理`, { pending, inflight });
+        }
+      }
+      const archivedAt = archived ? now : null;
+      this.db.prepare('UPDATE members SET archived_at=?, released=1, owner=NULL WHERE id=?').run(archivedAt, memberId);
+      this.event(archived ? 'session_archived' : 'session_restored', null, null,
+        { memberId, role: target.role, provider: target.provider, sessionName: target.session_name });
+      return { memberId, archivedAt };
     });
   }
   unregisterSession(memberId) {
@@ -433,11 +523,79 @@ export class Channel {
       return { disconnected: true };
     });
   }
+
+  workerConnection(leaderOwner, { action, memberId, connectionId, reason }) {
+    requireValue(['diagnose', 'release', 'request-disconnect'].includes(action), 'INVALID_INPUT', '无效的 Worker 连接操作');
+    string(memberId, 'memberId');
+    if (action !== 'diagnose') {
+      string(connectionId, 'connectionId');
+      reason = string(reason, 'reason', 240).trim();
+    }
+    return this.tx(() => {
+      const leader = this.owner(leaderOwner);
+      requireValue(leader.role === 'leader', 'LEADER_REQUIRED', '只有当前项目 Leader 可以管理 Worker 连接');
+      const worker = this.db.prepare('SELECT * FROM members WHERE id=?').get(memberId);
+      requireValue(worker?.role === 'worker' && worker.archived_at === null, 'WORKER_REQUIRED', '请选择本项目未归档的 Worker');
+      const generation = worker.owner && !worker.released ? ownerFingerprint(worker.owner) : null;
+      const host = generation ? this.db.prepare('SELECT * FROM worker_connection WHERE member_id=? AND connection_id=?')
+        .get(memberId, generation) : null;
+      const processState = host ? localProcessState(host.pid) : 'unknown';
+      const now = this.clock();
+      const inflight = this.workerInflight(memberId, now);
+      if (action === 'diagnose') return {
+        memberId, provider: worker.provider, sessionName: worker.session_name, connectionId: generation,
+        released: Boolean(worker.released), heartbeatAt: worker.heartbeat_at,
+        heartbeatFresh: Boolean(generation && now - worker.heartbeat_at < this.policy.endpointTtlMs),
+        processState, busy: processState === 'alive' && host.checked_at !== null && now - host.checked_at < this.policy.endpointTtlMs
+          ? Boolean(host.busy) : null,
+        inflight, disconnectRequested: Boolean(host?.requested_at != null),
+      };
+      requireValue(generation === connectionId, 'WORKER_CONNECTION_CHANGED', 'Worker 连接已变化，请重新诊断');
+      requireValue(host, 'WORKER_CONTROL_UNAVAILABLE', '此连接没有登记支持协作断开的本机 Pi 端点');
+      const detail = { memberId, connectionId, reason };
+      if (action === 'release') {
+        requireValue(processState === 'exited', 'WORKER_EXIT_NOT_CONFIRMED', '无法确认旧 Pi 进程已退出，不能释放端点');
+        requireValue(!inflight, 'WORKER_INFLIGHT', 'Worker 仍有有效消息租约，请等待其自然结算');
+        this.db.prepare('UPDATE members SET released=1 WHERE id=?').run(memberId);
+        this.event('worker_endpoint_released', null, leader.provider, detail, leader.id);
+        return { memberId, released: true };
+      }
+      requireValue(processState === 'alive', 'WORKER_LIVE_NOT_CONFIRMED', '无法确认旧 Pi 进程正在运行，无法请求正常断开');
+      if (host.requested_at === null) {
+        this.db.prepare('UPDATE worker_connection SET requested_at=?,requested_by=?,reason=? WHERE member_id=?')
+          .run(now, leader.id, reason, memberId);
+        this.event('worker_disconnect_requested', null, leader.provider, detail, leader.id);
+      }
+      return { memberId, requested: true };
+    });
+  }
+
+  workerInflight(memberId, now) {
+    return this.db.prepare(`SELECT count(*) AS total FROM messages
+      WHERE recipient_member_id=? AND status='inflight' AND lease_until>?`).get(memberId, now).total;
+  }
+
+  piCheckpoint(owner, busy) {
+    return this.tx(() => {
+      const worker = this.owner(owner);
+      const now = this.clock();
+      const generation = ownerFingerprint(owner);
+      const host = this.db.prepare('SELECT requested_at,requested_by,reason FROM worker_connection WHERE member_id=? AND connection_id=?')
+        .get(worker.id, generation);
+      if (!host) return false;
+      this.db.prepare('UPDATE worker_connection SET checked_at=?,busy=? WHERE member_id=?').run(now, Number(busy), worker.id);
+      if (worker.role !== 'worker' || busy || host.requested_at === null || this.workerInflight(worker.id, now)) return false;
+      this.db.prepare('UPDATE members SET released=1 WHERE id=?').run(worker.id);
+      this.event('worker_disconnected_gracefully', null, worker.provider,
+        { memberId: worker.id, connectionId: generation, requestedBy: host.requested_by, reason: host.reason }, worker.id);
+      return true;
+    });
+  }
   resolveRecipient(input) {
     const reference = input.toSession ?? input.to;
     if (input.toRole !== undefined) {
       requireValue(input.toRole === 'leader' || input.toRole === 'worker', 'INVALID_INPUT', 'toRole 必须为 leader 或 worker');
-      const rows = this.db.prepare('SELECT * FROM members WHERE role=? ORDER BY created_at,id').all(input.toRole);
+      const rows = this.db.prepare('SELECT * FROM members WHERE role=? AND archived_at IS NULL ORDER BY created_at,id').all(input.toRole);
       requireValue(rows.length > 0, 'RECIPIENT_NOT_FOUND', `项目内没有 ${input.toRole} session`);
       requireValue(rows.length === 1, 'AMBIGUOUS_RECIPIENT', `${input.toRole} 对应多个 session，请指定 toSession`);
       return rows[0];
@@ -446,7 +604,7 @@ export class Channel {
     const byId = this.db.prepare('SELECT * FROM members WHERE id=?').get(reference);
     if (byId) return byId;
     const providerName = provider(reference);
-    const rows = this.db.prepare('SELECT * FROM members WHERE provider=? ORDER BY created_at,id').all(providerName);
+    const rows = this.db.prepare('SELECT * FROM members WHERE provider=? AND archived_at IS NULL ORDER BY created_at,id').all(providerName);
     requireValue(rows.length > 0, 'RECIPIENT_NOT_FOUND', `没有登记 provider=${providerName} 的 session`);
     requireValue(rows.length === 1, 'AMBIGUOUS_RECIPIENT', `provider=${providerName} 对应多个 session，请指定 toSession`);
     return rows[0];
@@ -496,6 +654,8 @@ export class Channel {
       requireValue(old.fingerprint === fingerprint, 'IDEMPOTENCY_CONFLICT', '同一幂等键的消息内容不同');
       return { ...message(old), duplicate: true };
     }
+    requireValue(!this.db.prepare(`SELECT 1 FROM members WHERE id IN (?,?) AND archived_at IS NOT NULL`)
+      .get(senderMemberId, recipientMemberId), 'SESSION_ARCHIVED', '消息涉及已归档的 Worker，请先恢复该成员');
     const pending = this.db.prepare("SELECT count(*) AS n FROM messages WHERE status IN ('pending','inflight')").get().n;
     requireValue(pending < this.policy.maxPending, 'QUEUE_FULL', '待处理消息已达上限，请检查消费者');
     const id = randomUUID();
@@ -540,7 +700,7 @@ export class Channel {
         (id,sender,sender_member_id,sender_role,sender_model,sender_session_id,subject,body,idempotency_key,fingerprint,created_at)
         VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(id, endpoint.provider, endpoint.id, endpoint.role, endpoint.model,
         endpoint.session_id, subject, body, key, fingerprint, now);
-      const recipients = this.db.prepare('SELECT * FROM members WHERE id<>? ORDER BY created_at,id').all(endpoint.id);
+      const recipients = this.db.prepare('SELECT * FROM members WHERE id<>? AND archived_at IS NULL ORDER BY created_at,id').all(endpoint.id);
       for (const recipient of recipients) {
         const envelope = this.validateEnvelope(endpoint, {
           toSession: recipient.id, kind: 'notice', key: `broadcast:${id}:${recipient.id}`, subject, body,
@@ -566,17 +726,19 @@ export class Channel {
       AND NOT EXISTS(SELECT 1 FROM codex_runs WHERE message_id=messages.id AND finished_at IS NULL)`).all(now, now);
     for (const row of expired) this.retry(row, row.expires_at <= now ? 'MESSAGE_EXPIRED' : 'LEASE_EXPIRED');
   }
-  receive(owner) {
+  receive(owner, expectedMessageId = null) {
     return this.tx(() => {
       const endpoint = this.owner(owner);
       requireValue(!this.db.prepare('SELECT 1 FROM codex_managed WHERE member_id=?').get(endpoint.id),
         'MANAGED_RECEIVER', '此会话由 Codex Supervisor 领取，禁止手动消费');
+      if (endpoint.role === 'worker' && endpoint.provider === 'pi' && this.db.prepare(`SELECT 1 FROM worker_connection
+        WHERE member_id=? AND connection_id=? AND requested_at IS NOT NULL`).get(endpoint.id, ownerFingerprint(owner))) return null;
       this.settle();
       const active = this.db.prepare("SELECT id FROM messages WHERE recipient_member_id=? AND status='inflight'").get(endpoint.id);
       if (active) return null;
       const row = this.db.prepare(`SELECT * FROM messages WHERE recipient_member_id=? AND status='pending' AND available_at<=?
         ORDER BY created_at,rowid LIMIT 1`).get(endpoint.id, this.clock());
-      if (!row) return null;
+      if (!row || (expectedMessageId !== null && row.id !== expectedMessageId)) return null;
       const now = this.clock();
       this.db.prepare(`UPDATE messages SET status='inflight',attempts=attempts+1,lease_owner=?,lease_token=?,
         lease_until=?,handling_deadline=?,recipient_session_id=? WHERE id=?`).run(owner, randomUUID(),
@@ -617,10 +779,41 @@ export class Channel {
   claim(endpoint, owner, id, token) {
     string(id, 'id'); string(token, 'leaseToken');
     const row = this.db.prepare('SELECT * FROM messages WHERE id=?').get(id);
-    requireValue(row && row.status === 'inflight' && row.recipient_member_id === endpoint.id &&
-      row.lease_owner === owner && row.lease_token === token && row.lease_until > this.clock() &&
-      row.handling_deadline > this.clock() && row.expires_at > this.clock(),
-    'LEASE_FENCED', '消息租约已失效，不能确认或回复；请重新领取');
+    const now = this.clock();
+    const failed = [];
+    if (!row) failed.push('message_missing');
+    else {
+      if (row.status !== 'inflight') failed.push('status');
+      if (row.recipient_member_id !== endpoint.id) failed.push('recipient');
+      if (row.lease_owner !== owner) failed.push('owner');
+      if (row.lease_token !== token) failed.push('token');
+      if (row.lease_until <= now) failed.push('lease_expired');
+      if (row.handling_deadline <= now) failed.push('handling_expired');
+      if (row.expires_at <= now) failed.push('message_expired');
+    }
+    if (failed.length > 0) {
+      const activeRun = this.db.prepare('SELECT 1 FROM codex_runs WHERE message_id=? AND finished_at IS NULL').get(id);
+      throw new ChannelError('LEASE_FENCED',
+        `消息租约已失效 (${failed.join(',') || 'unknown'})；请重新领取`, {
+          messageId: id,
+          memberId: endpoint.id,
+          provider: endpoint.provider,
+          role: endpoint.role,
+          failureReasons: failed,
+          observedAt: now,
+          message: row ? {
+            status: row.status,
+            attempts: row.attempts,
+            recipientMatches: row.recipient_member_id === endpoint.id,
+            ownerMatches: row.lease_owner === owner,
+            leaseTokenMatches: row.lease_token === token,
+            leaseRemainingMs: row.lease_until === null ? null : row.lease_until - now,
+            handlingRemainingMs: row.handling_deadline === null ? null : row.handling_deadline - now,
+            messageRemainingMs: row.expires_at - now,
+            activeManagedRun: Boolean(activeRun),
+          } : null,
+        });
+    }
     return row;
   }
   renew(owner, id, token) {
@@ -719,7 +912,8 @@ export class Channel {
       .all(target.id, limit).map(message);
   }
   status() {
-    const members = this.db.prepare(`SELECT id,provider,role,session_id,session_name,heartbeat_at,released,model,created_at
+    const archiveColumn = this.schemaVersion >= 5 ? 'archived_at' : 'NULL AS archived_at';
+    const members = this.db.prepare(`SELECT id,provider,role,session_id,session_name,heartbeat_at,released,model,created_at,${archiveColumn}
       FROM members ORDER BY role,created_at,id`).all()
       .map(row => ({ ...row, online: !row.released && this.clock() - row.heartbeat_at < this.policy.endpointTtlMs }));
     return {

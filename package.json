@@ -1,6 +1,6 @@
 {
   "name": "agent-channel",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A local, durable collaboration channel for Pi, Codex, and other agent harnesses",
   "private": true,
   "type": "module",
@@ -8,7 +8,10 @@
   "bin": { "agent-channel": "./cli.mjs" },
   "scripts": {
     "test": "node --test test/*.test.mjs",
-    "test:codex-host": "node --test test/codex-host.test.mjs"
+    "test:codex-host": "node --test test/codex-host.test.mjs",
+    "test:pi-runtime": "node --test test/pi-runtime.test.mjs",
+    "test:pi-codex-runtime": "node --test test/pi-codex-runtime.test.mjs",
+    "test:codex-leader-runtime": "node --test test/codex-leader-pi-workers.test.mjs"
   },
   "keywords": ["agent-channel", "pi-package", "codex", "agents", "messaging"],
   "pi": {

@@ -22,12 +22,13 @@ async function withDeadline(promise, milliseconds, error) {
 
 export class CodexHost {
   constructor(root, binary, { timeoutMs = 15000, closeTimeoutMs = 5000, spawnFn = spawn } = {}) {
-    const home = realpathSync(join(root, '.agent-channel', 'codex-home'));
-    const rel = relative(root, home);
+    const projectRoot = realpathSync(root);
+    const home = realpathSync(join(projectRoot, '.agent-channel', 'codex-home'));
+    const rel = relative(projectRoot, home);
     if (rel !== join('.agent-channel', 'codex-home'))
       throw new ChannelError('INVALID_CODEX_HOME', '托管使用项目自己的 .agent-channel/codex-home，不能重定向到其他目录');
     this.child = spawnFn(binary, ['app-server', '--listen', 'stdio://'], {
-      cwd: root, env: { ...process.env, CODEX_HOME: home }, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
+      cwd: projectRoot, env: { ...process.env, CODEX_HOME: home }, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
     });
     this.timeoutMs = timeoutMs;
     this.closeTimeoutMs = closeTimeoutMs;
@@ -66,7 +67,10 @@ export class CodexHost {
       } else if (frame.id !== undefined) {
         const pending = this.pending.get(frame.id);
         if (!pending) return;
-        if (frame.error) pending.reject(new ChannelError('HOST_REJECTED', `${pending.method} 被宿主拒绝 (${frame.error.code})`));
+        if (frame.error) {
+          const detail = typeof frame.error.message === 'string' ? `：${frame.error.message.slice(0, 512)}` : '';
+          pending.reject(new ChannelError('HOST_REJECTED', `${pending.method} 被宿主拒绝 (${frame.error.code})${detail}`));
+        }
         else if (Object.hasOwn(frame, 'result')) pending.resolve(frame.result);
         else this.fail(new ChannelError('HOST_PROTOCOL', `${pending.method} 缺少 RPC 结果`));
       }

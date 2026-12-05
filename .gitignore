@@ -9,3 +9,6 @@ dist/
 .env.*
 !.env.example
 npm-debug.log*
+*.bak-*
+*.local.md
+/agentChannelReadme.md

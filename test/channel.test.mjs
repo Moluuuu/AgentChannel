@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, copyFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, rmSync, copyFileSync, writeFileSync, mkdirSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFile } from 'node:child_process';
@@ -31,6 +31,98 @@ function fixture(t, overrides = {}, realTime = false) {
 const input = (key = 'task-1') => ({ to: 'pi', kind: 'request', key, subject: '只读检查', body: '核查并提供证据' });
 const code = expected => error => error.code === expected;
 
+test('Leader 仅释放已确认退出的旧 Worker 端点，并保护有效租约、记录及后续连接', async t => {
+  const f = fixture(t, { leaseMs: POLICY.leaseMs, maxHandlingMs: POLICY.maxHandlingMs }, true);
+  const c = f.channel;
+  const leader = f.connect();
+  const worker = c.registerSession({ provider: 'pi', role: 'worker', sessionId: 'stale-pi', sessionName: 'Stale Pi' });
+  const other = c.connect({ provider: 'codex', role: 'worker', sessionId: 'desktop-worker', sessionName: 'Desktop Worker' });
+  const diagnose = memberId => c.workerConnection(leader, { action: 'diagnose', memberId });
+  assert.throws(() => c.workerConnection(other.owner, { action: 'diagnose', memberId: worker.memberId }), code('LEADER_REQUIRED'));
+  const desktop = diagnose(other.memberId);
+  assert.equal(desktop.processState, 'unknown');
+  assert.throws(() => c.workerConnection(leader, { action: 'release', ...desktop, reason: 'unverified' }), code('WORKER_CONTROL_UNAVAILABLE'));
+  const pending = c.send(leader, { ...input('retained'), toSession: worker.memberId });
+  const openWorker = `import {Channel} from ${JSON.stringify(moduleUrl)};
+    const c=new Channel(process.argv[1]);
+    const p=c.connect({provider:'pi',role:'worker',sessionId:'stale-pi',sessionName:'Stale Pi'},{piRuntime:true});
+    c.receive(p.owner); c.close();`;
+  await run(process.execPath, ['--input-type=module', '-e', openWorker, f.root]);
+  const old = diagnose(worker.memberId);
+  assert.equal(old.processState, 'exited');
+  assert.equal(old.heartbeatFresh, true);
+  const release = () => c.workerConnection(leader, { action: 'release', memberId: worker.memberId,
+    connectionId: old.connectionId, reason: '旧进程已退出' });
+  assert.throws(release, code('WORKER_INFLIGHT'));
+  const second = c.send(leader, { ...input('queued'), toSession: worker.memberId });
+  c.clock = () => Date.now() + POLICY.leaseMs;
+  const before = [c.get(pending.id), c.get(second.id)];
+  assert.equal(release().released, true);
+  assert.deepEqual([c.get(pending.id), c.get(second.id)], before);
+  const newOwner = c.connect({ provider: 'pi', role: 'worker', sessionId: 'stale-pi', sessionName: 'Stale Pi' }, { piRuntime: true });
+  assert.equal(newOwner.memberId, worker.memberId);
+  assert.throws(release, code('WORKER_CONNECTION_CHANGED'));
+  assert.equal(c.events().find(event => event.type === 'worker_endpoint_released').detail.reason, '旧进程已退出');
+});
+
+test('归档保留 Worker 历史和稳定身份，阻止派发、公告与重连，恢复后可接回', t => {
+  const f = fixture(t, { leaseMs: 300, maxHandlingMs: 500 });
+  const c = f.channel;
+  const leader = f.connect();
+  const pi = { provider: 'pi', role: 'worker', sessionId: 'archive-pi', sessionName: 'Pi Worker' };
+  const worker = c.connect(pi);
+  const target = { ...input('before-archive'), toSession: worker.memberId };
+  const request = c.send(leader, target);
+  assert.throws(() => c.setWorkerArchived(worker.memberId, true), code('SESSION_ONLINE'));
+  f.advance(f.policy.endpointTtlMs);
+  assert.throws(() => c.setWorkerArchived(worker.memberId, true), error =>
+    error.code === 'SESSION_HAS_OPEN_MESSAGES' && error.details.pending === 1);
+  const claim = c.receive(worker.owner);
+  f.advance(f.policy.endpointTtlMs);
+  assert.throws(() => c.setWorkerArchived(worker.memberId, true), error =>
+    error.code === 'SESSION_HAS_OPEN_MESSAGES' && error.details.inflight === 1);
+  c.reply(worker.owner, claim.id, claim.lease_token, { outcome: 'completed', body: '已处理' });
+  c.disconnect(worker.owner);
+  const archive = c.setWorkerArchived(worker.memberId, true);
+  assert.equal(c.setWorkerArchived(worker.memberId, true).archivedAt, archive.archivedAt);
+  assert.throws(() => c.connect(pi), code('SESSION_ARCHIVED'));
+  assert.throws(() => c.send(leader, { ...target, key: 'after-archive' }), code('SESSION_ARCHIVED'));
+  assert.equal(c.send(leader, target).id, request.id);
+  assert.deepEqual(c.broadcast(leader, { key: 'after-archive', subject: '公告', body: '通知' }).deliveries, []);
+  assert.throws(() => c.unregisterSession(worker.memberId), code('SESSION_HAS_HISTORY'));
+  f.reopen();
+  assert.equal(f.channel.inbox(worker.memberId)[0].status, 'acked');
+  assert.equal(f.channel.status().members.find(member => member.id === worker.memberId).archived_at, archive.archivedAt);
+  f.channel.setWorkerArchived(worker.memberId, false);
+  assert.equal(f.channel.connect(pi).memberId, worker.memberId);
+});
+
+test('v4 观察台兼容，迁移后仍在运行的 v4 写入端也受归档约束', t => {
+  const f = fixture(t);
+  const leader = f.connect();
+  const worker = f.channel.registerSession({ provider: 'pi', role: 'worker', sessionId: 'old-worker', sessionName: 'Old Worker' });
+  const database = join(f.root, '.agent-channel', 'channel.sqlite');
+  const legacy = new DatabaseSync(database);
+  try {
+    legacy.exec('DROP TRIGGER active_message_members; ALTER TABLE members DROP COLUMN archived_at; PRAGMA user_version=4');
+    const observer = new Channel(f.root, { readOnly: true });
+    try {
+      assert.equal(observer.schemaVersion, 4);
+      assert.equal(observer.status().members.find(member => member.id === worker.memberId).archived_at, null);
+    } finally { observer.close(); }
+    const reconnect = legacy.prepare('UPDATE members SET released=0 WHERE id=?');
+    const enqueue = legacy.prepare(`INSERT INTO messages
+      (id,sender,recipient,sender_member_id,recipient_member_id,sender_role,recipient_role,kind,subject,body,
+       idempotency_key,fingerprint,created_at,expires_at,available_at)
+      VALUES ('legacy','codex','pi',?,?,'leader','worker','notice','Legacy','Fixture','legacy','fingerprint',0,1,0)`);
+    f.reopen();
+    assert.equal(f.channel.schemaVersion, 5);
+    f.channel.setWorkerArchived(worker.memberId, true);
+    assert.throws(() => reconnect.run(worker.memberId), /CHECK constraint failed/);
+    assert.throws(() => enqueue.run(f.channel.db.prepare('SELECT id FROM members WHERE owner=?').get(leader).id, worker.memberId), /SESSION_ARCHIVED/);
+  } finally { legacy.close(); }
+});
+
 test('幂等发送、持久化、事务回复和重复确认', t => {
   const f = fixture(t);
   const codex = f.connect(), pi = f.connect('pi');
@@ -55,6 +147,30 @@ test('幂等发送、持久化、事务回复和重复确认', t => {
   assert.throws(() => f.channel.reply(codex, received.id, received.lease_token, payload), code('INVALID_INPUT'));
   f.channel.ack(codex, received.id, received.lease_token);
   assert.equal(f.channel.ack(codex, received.id, received.lease_token).status, 'acked');
+});
+
+test('租约 fencing 报告失效条件但不泄露 lease token', t => {
+  const f = fixture(t);
+  const leader = f.connect();
+  const worker = f.connect('pi');
+  f.channel.send(worker, { to: 'codex', kind: 'notice', key: 'lease-diagnostic', subject: '测试', body: '检查租约诊断' });
+  const claim = f.channel.receive(leader);
+  assert.throws(() => f.channel.markRead(leader, claim.id, 'wrong-lease-token'), error => {
+    assert.equal(error.code, 'LEASE_FENCED');
+    assert.match(error.message, /token/);
+    assert.doesNotMatch(error.message, new RegExp(claim.lease_token));
+    assert.deepEqual(error.details.failureReasons, ['token']);
+    assert.equal(error.details.messageId, claim.id);
+    assert.equal(error.details.memberId, f.channel.status().leader.id);
+    assert.equal(error.details.message.status, 'inflight');
+    assert.equal(error.details.message.recipientMatches, true);
+    assert.equal(error.details.message.ownerMatches, true);
+    assert.equal(error.details.message.leaseTokenMatches, false);
+    assert.ok(error.details.message.leaseRemainingMs > 0);
+    assert.equal(JSON.stringify(error.details).includes(claim.lease_token), false);
+    assert.equal(JSON.stringify(error.details).includes(leader), false);
+    return true;
+  });
 });
 
 test('有限等待收到异步消息并有超时边界', async t => {
@@ -101,7 +217,7 @@ test('项目公告投递给在线与离线登记成员，已读与消费确认�
 });
 
 test('v1 数据库迁移保留已有消息并补齐 v3 多 session 字段', t => {
-  const root = mkdtempSync(join(tmpdir(), 'caoxiu-channel-v1-test-'));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'caoxiu-channel-v1-test-')));
   const policy = { ...POLICY };
   mkdirSync(join(root, '.agent-channel'), { recursive: true });
   const path = join(root, '.agent-channel', 'channel.sqlite');
@@ -136,7 +252,7 @@ test('v1 数据库迁移保留已有消息并补齐 v3 多 session 字段', t =>
   let migrated, readOnly;
   try {
     migrated = new Channel(root, { clock: () => 1000000, policy });
-    assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version, 4);
+    assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version, 5);
     assert.equal(migrated.get('legacy').body, '保留正文');
     assert.equal(migrated.get('legacy').broadcast_id, null);
     assert.match(migrated.get('legacy').task_id, /^task_[a-f0-9]{32}$/);
@@ -158,7 +274,7 @@ test('v1 数据库迁移保留已有消息并补齐 v3 多 session 字段', t =>
 });
 
 test('并发打开 v2 数据库只执行一次迁移并保留广播回执与幂等性', { timeout: 20000 }, async t => {
-  const root = mkdtempSync(join(tmpdir(), 'caoxiu-channel-v2-test-'));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'caoxiu-channel-v2-test-')));
   const path = join(root, '.agent-channel', 'channel.sqlite');
   mkdirSync(join(root, '.agent-channel'), { recursive: true });
   const legacy = new DatabaseSync(path);
@@ -227,7 +343,7 @@ test('并发打开 v2 数据库只执行一次迁移并保留广播回执与幂�
     c.close(); console.log(JSON.stringify({version,count}));`;
   const opened = await Promise.all(Array.from({ length: 4 }, () => run(process.execPath,
     ['--input-type=module', '-e', openScript, root])));
-  assert.deepEqual(opened.map(item => JSON.parse(item.stdout)), Array.from({ length: 4 }, () => ({ version: 4, count: 3 })));
+  assert.deepEqual(opened.map(item => JSON.parse(item.stdout)), Array.from({ length: 4 }, () => ({ version: 5, count: 3 })));
 
   const channel = new Channel(root);
   try {
@@ -329,7 +445,13 @@ test('租约过期重投，过期 token 无法确认', t => {
   f.channel.send(codex, input());
   const old = f.channel.receive(pi);
   f.advance(51);
-  assert.throws(() => f.channel.ack(pi, old.id, old.lease_token), code('LEASE_FENCED'));
+  assert.throws(() => f.channel.ack(pi, old.id, old.lease_token), error => {
+    assert.equal(error.code, 'LEASE_FENCED');
+    assert.deepEqual(error.details.failureReasons, ['lease_expired']);
+    assert.ok(error.details.message.leaseRemainingMs < 0);
+    assert.ok(error.details.message.handlingRemainingMs > 0);
+    return true;
+  });
   assert.equal(f.channel.receive(pi), null);
   f.advance(5);
   const next = f.channel.receive(pi);

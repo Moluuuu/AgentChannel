@@ -17,6 +17,9 @@ set-role   --session <members返回的memberId> --role leader|worker
 unregister --session <无消息历史的非leader memberId> 注销误登记成员
 members    查看项目成员、唯一 leader 与 session 收件队列
 disconnect --owner <owner>
+worker-diagnose --owner <leader owner> --session <worker memberId>
+worker-release --owner <leader owner> --session <worker memberId> --connection <connectionId> --reason <原因>
+worker-request-disconnect --owner <leader owner> --session <worker memberId> --connection <connectionId> --reason <原因>
 send       --owner <owner> --to-session <memberId> --kind request|notice --key <幂等键>
            [--task <taskId>] [--parent <父消息ID>]；也可用 --to-role leader
            --subject <主题> --body <文本> | --file <UTF-8消息文件>
@@ -55,7 +58,7 @@ let channel;
 try {
   const { Channel, ChannelError, PROJECT_ROOT } = await import('./channel.mjs');
   const { positionals, values: v } = parseArgs({ allowPositionals: true, options: Object.fromEntries(
-    ['agent','provider','role','session','name','model','owner','to','to-session','to-role','task','parent','kind','key','subject','body','file','id','lease','outcome','reason','limit','timeout-ms','root','port','project-root','mode','controller','turn','codex-bin']
+    ['agent','provider','role','session','name','model','owner','to','to-session','to-role','task','parent','kind','key','subject','body','file','id','lease','outcome','reason','limit','timeout-ms','root','port','project-root','mode','controller','turn','codex-bin','connection']
       .map(key => [key, { type: 'string' }])) });
   const [command] = positionals;
   if (!command || command === 'help') { console.log(help); }
@@ -64,6 +67,9 @@ try {
       connect: ['agent','provider','role','session','name','model'], heartbeat: ['owner'], 'set-model': ['owner','model'],
       register: ['provider','role','session','name','model'],
       'set-role': ['session','role'], unregister: ['session'], members: [], disconnect: ['owner'],
+      'worker-diagnose': ['owner','session'],
+      'worker-release': ['owner','session','connection','reason'],
+      'worker-request-disconnect': ['owner','session','connection','reason'],
       send: ['owner','to','to-session','to-role','task','parent','kind','key','subject','body','file'], receive: ['owner'],
       post: ['owner','key','subject','body','file'], recover: ['owner','id'], wait: ['owner','timeout-ms'],
       'manage-codex': ['session','mode'], 'managed-status': [], 'managed-release': ['controller'], 'managed-abandon': ['id'],
@@ -147,6 +153,13 @@ try {
       case 'unregister': result = channel.unregisterSession(v.session); break;
       case 'members': result = channel.status(); break;
       case 'disconnect': result = channel.disconnect(v.owner); break;
+      case 'worker-diagnose':
+      case 'worker-release':
+      case 'worker-request-disconnect':
+        result = channel.workerConnection(v.owner, {
+          action: command.slice('worker-'.length), memberId: v.session, connectionId: v.connection, reason: v.reason,
+        });
+        break;
       case 'send': result = channel.send(v.owner, { to: v['to-session'] ?? v.to,
         toRole: v['to-role'], taskId: v.task, parentMessageId: v.parent,
         kind: v.kind, key: v.key, subject: v.subject, body: body() }); break;
@@ -173,6 +186,9 @@ try {
     }
   }
 } catch (error) {
-  console.error(JSON.stringify({ ok: false, error: { code: error.code ?? 'CHANNEL_FAILURE', message: error.message } }));
+  console.error(JSON.stringify({ ok: false, error: {
+    code: error.code ?? 'CHANNEL_FAILURE', message: error.message,
+    ...(error.details ? { details: error.details } : {}),
+  } }));
   process.exitCode = 1;
 } finally { channel?.close(); }

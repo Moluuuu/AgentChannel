@@ -6,6 +6,8 @@
 - No dependency installation is required for the core or test suite.
 - Run `npm test` before submitting a change.
 - To include the native Codex App Server integration test, set `AGENT_CHANNEL_TEST_CODEX_BIN` to the absolute path of a Codex CLI executable and run `npm run test:codex-host`.
+- Set `AGENT_CHANNEL_TEST_PI_CLI` to the installed Pi package's `dist/bundle/cli.js` and run `npm run test:pi-runtime` for the native Pi cases. Set both variables to include the mixed-harness cases in `npm test`. These tests use isolated homes and local model fixtures.
+- Run `node build-desktop-plugin.mjs` to check the Desktop plugin build. The generated marketplace is written to the ignored `dist/desktop-marketplace` directory.
 
 ## Change expectations
 
