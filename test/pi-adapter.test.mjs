@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
@@ -10,7 +10,7 @@ import { createPiIndicator } from '../pi-indicator.mjs';
 
 const Type = { Object: value => value, String: () => ({}), Literal: value => value, Union: value => value, Optional: value => value };
 function fixture(t, { withCodex = true } = {}) {
-  const base = mkdtempSync(join(tmpdir(), 'agent-channel-pi-test-'));
+  const base = mkdtempSync(join(realpathSync(tmpdir()), 'agent-channel-pi-test-'));
   const projectRoot = join(base, 'project root');
   const otherRoot = join(base, 'other-project');
   mkdirSync(projectRoot);
