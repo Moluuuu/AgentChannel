@@ -67,6 +67,25 @@ function persistedCounts(root) {
   } finally { db.close(); }
 }
 
+test('Desktop Web 推送变更提示且服务退出时关闭事件流', {timeout:10000}, async t=>{
+  const root=mkdtempSync(join(tmpdir(),'channel-stream-'));
+  t.after(()=>rmSync(root,{recursive:true,force:true,maxRetries:3}));
+  const project=registerProject(root,root);
+  const server=await listen(t,root,{});
+  const path=`/api/projects/${project.id}/changes`;
+  assert.equal((await httpCall(server,path,{origin:'https://example.org'})).status,403);
+  const response=await fetch(`http://127.0.0.1:${server.address().port}${path}`,{signal:AbortSignal.timeout(6000)});
+  const reader=response.body.getReader();
+  try {
+    assert.equal(response.headers.get('content-type'),'text/event-stream');
+    await reader.read();
+    seed(root,'updates');
+    assert.equal(new TextDecoder().decode((await reader.read()).value),'data: changed\n\n');
+    server.endStreams();
+    assert.equal((await reader.read()).done,true);
+  } finally { await reader.cancel(); }
+});
+
 test('只读 API 隔离项目并隐藏 owner 与 lease 凭据', async t => {
   const base = mkdtempSync(join(tmpdir(), 'caoxiu-web-test-'));
   const hubRoot = join(base, 'hub');
@@ -89,6 +108,12 @@ test('只读 API 隔离项目并隐藏 owner 与 lease 凭据', async t => {
 
   const hubSnapshot = await httpCall(server, `/api/projects/${hub.id}/snapshot`);
   const projectSnapshot = await httpCall(server, `/api/projects/${registered.id}/snapshot`);
+  const [job]=projectSnapshot.body.tasks;
+  const selected=await httpCall(server,`/api/projects/${registered.id}/snapshot?task=${job.id}`);
+  assert.deepEqual(selected.body.task.history.map(entry=>entry.action),['created','claimed']);
+  assert.equal(selected.text.includes(projectData.lease),false);
+  const wrong=await httpCall(server,`/api/projects/${hub.id}/snapshot?task=${job.id}`);
+  assert.equal(wrong.body.task,null);
   assert.deepEqual([persistedCounts(hubRoot), persistedCounts(projectRoot)], before);
   assert.deepEqual(hubSnapshot.body.messages.map(message => message.body), ['Body hub']);
   assert.deepEqual(projectSnapshot.body.messages.map(message => message.body), ['Body project']);
@@ -160,7 +185,7 @@ test('显式注册新项目会初始化隔离队列', t => {
   const project = registerProject(hubRoot, projectRoot, 'New project');
   const db = new DatabaseSync(join(projectRoot, '.agent-channel', 'channel.sqlite'), { readOnly: true });
   try {
-    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 5);
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 6);
     assert.equal(db.prepare("SELECT value FROM meta WHERE key='root'").get().value, realpathSync(projectRoot));
   } finally { db.close(); }
   assert.equal(listProjects(hubRoot).some(item => item.id === project.id), true);

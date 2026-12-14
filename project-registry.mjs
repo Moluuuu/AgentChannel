@@ -1,12 +1,42 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import { homedir } from 'node:os';
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
+import { basename, isAbsolute, join, resolve } from 'node:path';
 import { realpathSync, statSync } from 'node:fs';
 import { Channel, ChannelError, PROJECT_ROOT } from './channel.mjs';
 
 const registryFile = root => join(root, '.agent-channel', 'dashboard-projects.json');
 const idFor = root => createHash('sha256').update(root).digest('hex').slice(0, 16);
 const labelFor = root => basename(root.replace(/[\\/]+$/, '')) || root;
+
+export function defaultHub() {
+  const path = process.env.AGENT_CHANNEL_DESKTOP_DATA ??
+    join(process.env.LOCALAPPDATA || join(homedir(),'.local','share'), 'AgentChannel');
+  if (!isAbsolute(path)) throw new ChannelError('INVALID_HUB','Hub 路径必须是绝对路径');
+  return resolve(path);
+}
+
+// The existing JSON file remains readable by older observers. Serialize read/modify/rename across processes.
+function editRegistry(hubRoot, edit) {
+  mkdirSync(hubRoot,{recursive:true});
+  const hub = realpathSync(hubRoot);
+  const path = registryFile(hub);
+  mkdirSync(join(hub,'.agent-channel'),{recursive:true});
+  const lock = new DatabaseSync(join(hub,'.agent-channel','registry-lock.sqlite'),{timeout:5000});
+  try {
+    lock.exec('BEGIN IMMEDIATE');
+    const entries = listProjects(hub).map(({id,name,root})=>({id,name,root}));
+    const result = edit(entries,hub);
+    if (entries.length>20) throw new ChannelError('PROJECT_LIMIT','最多注册 20 个项目');
+    const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
+    try {
+      writeFileSync(temporary, JSON.stringify({schemaVersion:1,projects:entries},null,2)+'\n',{flag:'wx',flush:true});
+      renameSync(temporary,path);
+    } finally { if (existsSync(temporary)) unlinkSync(temporary); }
+    return result;
+  } finally { lock.close(); }
+}
 
 export function listProjects(hubRoot = PROJECT_ROOT) {
   const hub = realpathSync(hubRoot);
@@ -46,47 +76,25 @@ export function projectById(id, hubRoot = PROJECT_ROOT) {
 }
 
 export function registerProject(hubRoot, projectRoot, name = null) {
-  const hub = realpathSync(hubRoot);
   const root = realpathSync(projectRoot);
   const channel = new Channel(root, { readOnly: existsSync(join(root, '.agent-channel', 'channel.sqlite')) });
   channel.close();
-  const projects = listProjects(hub);
   const id = idFor(root);
-  const next = projects.map(project => ({ id: project.id, name: project.name, root: project.root }));
-  const entry = { id, name: name?.trim() || labelFor(root), root };
-  if (entry.name.length > 80) throw new ChannelError('INVALID_INPUT', '项目名称最多 80 个字符');
-  const index = next.findIndex(project => project.id === id);
-  if (index >= 0) next[index] = entry;
-  else next.push(entry);
-  if (next.length > 20) throw new ChannelError('PROJECT_LIMIT', '最多注册 20 个项目');
-
-  const directory = join(hub, '.agent-channel');
-  mkdirSync(directory, { recursive: true });
-  const path = registryFile(hub);
-  const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
-  try {
-    writeFileSync(temporary, `${JSON.stringify({ schemaVersion: 1, projects: next }, null, 2)}\n`, { flag: 'wx' });
-    renameSync(temporary, path);
-  } finally {
-    if (existsSync(temporary)) unlinkSync(temporary);
-  }
-  return { id, name: entry.name, root, isHub: root === hub };
+  return editRegistry(hubRoot,(entries,hub)=>{
+    const index = entries.findIndex(entry=>entry.id===id);
+    const entry = {id,name:name?.trim() || entries[index]?.name || labelFor(root),root};
+    if (entry.name.length>80) throw new ChannelError('INVALID_INPUT','项目名称最多 80 个字符');
+    if (index<0) entries.push(entry);
+    else entries[index]=entry;
+    return {...entry,isHub:root===hub};
+  });
 }
 
 export function removeProject(hubRoot, id) {
-  const hub = realpathSync(hubRoot);
-  const projects = listProjects(hub);
-  const target = projects.find(project => project.id === id);
-  if (!target) throw new ChannelError('PROJECT_NOT_FOUND', '未找到该项目');
-  const path = registryFile(hub);
-  const retained = projects.filter(project => project.id !== id)
-    .map(project => ({ id: project.id, name: project.name, root: project.root }));
-  const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
-  try {
-    writeFileSync(temporary, `${JSON.stringify({ schemaVersion: 1, projects: retained }, null, 2)}\n`, { flag: 'wx' });
-    renameSync(temporary, path);
-  } finally {
-    if (existsSync(temporary)) unlinkSync(temporary);
-  }
-  return { removed: target.id, name: target.name };
+  return editRegistry(hubRoot,entries=>{
+    const index = entries.findIndex(entry=>entry.id===id);
+    if (index<0) throw new ChannelError('PROJECT_NOT_FOUND','未找到该项目');
+    const [target] = entries.splice(index,1);
+    return {removed:target.id,name:target.name};
+  });
 }

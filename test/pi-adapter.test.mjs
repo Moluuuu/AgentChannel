@@ -8,7 +8,8 @@ import { Channel, POLICY } from '../channel.mjs';
 import { installPiAdapter } from '../pi-adapter.mjs';
 import { createPiIndicator } from '../pi-indicator.mjs';
 
-const Type = { Object: value => value, String: () => ({}), Literal: value => value, Union: value => value, Optional: value => value };
+const Type = { Object: value => value, String: () => ({}), Array: value => [value], Integer: () => ({}),
+  Literal: value => value, Union: value => value, Optional: value => value };
 function fixture(t, { withCodex = true } = {}) {
   const base = mkdtempSync(join(realpathSync(tmpdir()), 'agent-channel-pi-test-'));
   const projectRoot = join(base, 'project root');
@@ -66,7 +67,7 @@ function piSession(projectRoot, sessionId, open, initialCwd = projectRoot) {
     clearTimer: () => { activeTimer = undefined; },
   });
   return {
-    pi, tools, commands, notifications, injected, entries, statuses, confirmations, adapter, ctx,
+    pi, tools, commands, notifications, injected, entries, statuses, confirmations, adapter, ctx, events,
     start: () => events.get('session_start')({ reason: 'reload' }, ctx),
     shutdown: () => events.get('session_shutdown')({ reason: 'reload' }, ctx),
     command: args => commands.get('channel').handler(args, ctx),
@@ -143,6 +144,29 @@ test('主题状态小组件使用紧凑 AC 标记表达连接、处理和错误�
   assert.equal(lastStatus(f), '<dim>AC · dis</dim>');
   await f.connectArgs('leader --project relative-path');
   assert.equal(lastStatus(f), '<error>AC</error>');
+});
+
+test('Pi 收到暂停时不打断用户转向的轮次，空闲后再交接',async t=>{
+  const f=fixture(t);
+  f.start();
+  await f.connect('worker');
+  const sent=f.channel.send(f.codex,request('pause-in-user-turn'));
+  f.tick();
+  f.setIdle(false);
+  const abort=t.mock.fn();
+  f.ctx.abort=abort;
+  f.events.get('message_start')({message:f.injected[0][0]});
+  f.events.get('message_start')({message:{role:'user'}});
+  const task=f.channel.tasks.show(sent.task_id);
+  f.channel.tasks.command(f.codex,{action:'pause',reason:'check',id:task.id,revision:task.revision,
+    message:sent.id,attempt:task.attempt});
+  f.tick();
+  assert.equal(abort.mock.callCount(),0);
+  assert.equal(f.events.get('tool_call')(),undefined);
+  assert.equal(f.channel.tasks.show(task.id).state,'stopping');
+  f.setIdle(true);
+  f.tick();
+  assert.equal(f.channel.tasks.show(task.id).state,'paused');
 });
 
 test('主题状态小组件区分等待重投、异常队列和租约过期', async t => {

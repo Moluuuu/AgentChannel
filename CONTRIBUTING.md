@@ -8,6 +8,9 @@
 - To include the native Codex App Server integration test, set `AGENT_CHANNEL_TEST_CODEX_BIN` to the absolute path of a Codex CLI executable and run `npm run test:codex-host`.
 - Set `AGENT_CHANNEL_TEST_PI_CLI` to the installed Pi package's `dist/bundle/cli.js` and run `npm run test:pi-runtime` for the native Pi cases. Set both variables to include the mixed-harness cases in `npm test`. These tests use isolated homes and local model fixtures.
 - Run `node build-desktop-plugin.mjs` to check the Desktop plugin build. The generated marketplace is written to the ignored `dist/desktop-marketplace` directory.
+- Run `node --test test/desktop-relay.test.mjs test/desktop-hooks.test.mjs test/desktop-hub.test.mjs` for isolated delivery, service recovery and hook checks. With `AGENT_CHANNEL_TEST_CODEX_BIN` set, the test installs a temporary plugin in a disposable Codex home and calls `hooks/list` over stdio. It does not change hook trust or start a model turn. Real App delivery and trusted events require [separate acceptance](docs/acceptance.md).
+- For browser acceptance set `AGENT_CHANNEL_TEST_PLAYWRIGHT` to a Playwright package directory and optionally `AGENT_CHANNEL_TEST_CHROMIUM` to a local Chromium executable. Run `npm run test:web-browser`. To capture visuals, point `AGENT_CHANNEL_TEST_SCREENSHOTS` to an existing disposable directory. Keep screenshots out of the release.
+- Verify the Pi package by unpacking `npm pack --ignore-scripts` into a disposable directory, setting `AGENT_CHANNEL_TEST_PI_EXTENSION` to its absolute `.pi/extensions/agent-channel.ts` path and rerunning the Pi runtime tests. Build release archives from a reviewed source tree without personal overrides.
 
 ## Change expectations
 

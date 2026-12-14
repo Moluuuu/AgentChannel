@@ -4,6 +4,7 @@ import { mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { TaskBoard, migrateTasks, inboxOrder } from './tasks.mjs';
 
 export const PROJECT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)));
 export const POLICY = JSON.parse(readFileSync(new URL('./config.json', import.meta.url), 'utf8'));
@@ -105,7 +106,7 @@ function migrateWorkerArchive(db) {
 
 // 同机、同一用户的协作协议。owner/lease token 用于隔离旧消费者，并非安全凭据。
 export class Channel {
-  constructor(root = PROJECT_ROOT, { dbPath, clock = Date.now, policy = POLICY, readOnly = false } = {}) {
+  constructor(root = PROJECT_ROOT, { dbPath, clock = Date.now, policy = POLICY, readOnly = false, maintenance = false } = {}) {
     requireValue(policy.schemaVersion === 1, 'CONFIG_VERSION', '通信配置 schemaVersion 必须为 1');
     for (const key of ['endpointTtlMs', 'leaseMs', 'maxHandlingMs', 'messageTtlMs', 'maxAttempts', 'maxBodyBytes', 'maxPending'])
       requireValue(Number.isSafeInteger(policy[key]) && policy[key] > 0, 'INVALID_CONFIG', `${key} 必须是正整数`);
@@ -115,15 +116,18 @@ export class Channel {
     this.clock = clock;
     this.policy = policy;
     const path = dbPath ?? join(this.root, '.agent-channel', 'channel.sqlite');
-    if (!readOnly) mkdirSync(dirname(path), { recursive: true });
+    if (!readOnly && !maintenance) mkdirSync(dirname(path), { recursive: true });
     this.db = readOnly
       ? new DatabaseSync(path, { readOnly: true, timeout: 5000 })
       : new DatabaseSync(path, { timeout: 5000 });
+    this.tasks = new TaskBoard(this);
     try {
-      if (readOnly) {
+      if (readOnly || maintenance) {
         const databaseVersion = this.db.prepare('PRAGMA user_version').get().user_version;
-        this.db.exec('PRAGMA query_only=ON;');
-        requireValue([3, 4, 5].includes(databaseVersion), 'SCHEMA_VERSION', '观察台支持 schema v3 至 v5；请先用当前 CLI 迁移旧项目');
+        if (readOnly) this.db.exec('PRAGMA query_only=ON;');
+        // Background maintenance must never perform a schema migration.
+        if (maintenance) requireValue(databaseVersion >= 4, 'SCHEMA_VERSION', '后台结算要求 v4 或更新版本');
+        requireValue([3, 4, 5, 6].includes(databaseVersion), 'SCHEMA_VERSION', '观察台支持 schema v3 至 v6；请先用当前 CLI 迁移旧项目');
         this.schemaVersion = databaseVersion;
         const saved = this.db.prepare("SELECT value FROM meta WHERE key='root'").get();
         requireValue(saved?.value === this.root, 'PROJECT_MISMATCH', '运行数据库不属于此项目路径');
@@ -134,7 +138,8 @@ export class Channel {
       try {
         this.tx(() => {
         const version = this.db.prepare('PRAGMA user_version').get().user_version;
-        requireValue(version <= 5, 'SCHEMA_VERSION', '数据库版本较新，请使用匹配的工具');
+        requireValue(version <= 6, 'SCHEMA_VERSION', '数据库版本较新，请使用匹配的工具');
+        requireValue(version!==5,'UPGRADE_REQUIRED','v5 项目需要先停止消费者并显式执行 upgrade，旧队列保持不变');
         if (version === 0) this.db.exec(`
           CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
           CREATE TABLE broadcasts (
@@ -184,7 +189,8 @@ export class Channel {
         if (version < 3) this.migrateV2ToV3();
         if (version < 4) migrateManaged(this.db);
         if (version < 5) migrateWorkerArchive(this.db);
-        this.schemaVersion = 5;
+        if (version < 6) migrateTasks(this.db);
+        this.schemaVersion = 6;
         const saved = this.db.prepare("SELECT value FROM meta WHERE key='root'").get();
         if (saved) requireValue(saved.value === this.root, 'PROJECT_MISMATCH', '运行数据库不属于此项目路径');
         else this.db.prepare('INSERT INTO meta VALUES (?, ?)').run('root', this.root);
@@ -471,13 +477,15 @@ export class Channel {
         requireValue(!this.db.prepare('SELECT 1 FROM codex_managed WHERE member_id=?').get(memberId),
           'MANAGED_RECEIVER', '请先停用该 Worker 的旧版 Codex 托管');
         const counts = this.db.prepare(`SELECT status,count(*) AS count FROM messages
-          WHERE status IN ('pending','inflight') AND (recipient_member_id=? OR (sender_member_id=? AND kind='request'))
+          WHERE status IN ('pending','inflight','held') AND (recipient_member_id=? OR (sender_member_id=? AND kind='request'))
           GROUP BY status`).all(memberId, memberId);
         if (counts.length) {
           const pending = counts.find(row => row.status === 'pending')?.count ?? 0;
           const inflight = counts.find(row => row.status === 'inflight')?.count ?? 0;
-          throw new ChannelError('SESSION_HAS_OPEN_MESSAGES', `仍有 ${pending} 条待领取、${inflight} 条未确认消息，请先处理`, { pending, inflight });
+          const held = counts.find(row => row.status === 'held')?.count ?? 0;
+          throw new ChannelError('SESSION_HAS_OPEN_MESSAGES', `仍有 ${pending} 条待领取、${inflight} 条未确认、${held} 条暂缓消息，请先处理`, { pending, inflight });
         }
+        this.checkTransfer(memberId);
       }
       const archivedAt = archived ? now : null;
       this.db.prepare('UPDATE members SET archived_at=?, released=1, owner=NULL WHERE id=?').run(archivedAt, memberId);
@@ -485,6 +493,11 @@ export class Channel {
         { memberId, role: target.role, provider: target.provider, sessionName: target.session_name });
       return { memberId, archivedAt };
     });
+  }
+  checkTransfer(memberId) {
+    if (this.schemaVersion>=6) requireValue(!this.db.prepare(
+      "SELECT 1 FROM tasks WHERE state='stopping' AND json_extract(control,'$.worker')=?").get(memberId),
+      'TRANSFER_PENDING','请先等待正在改派的任务完成交接');
   }
   unregisterSession(memberId) {
     string(memberId, 'memberId', 200);
@@ -503,6 +516,7 @@ export class Channel {
       requireValue(!history, 'SESSION_HAS_HISTORY', '该 session 已有消息历史，不能注销以保留通信记录');
       requireValue(!this.db.prepare('SELECT 1 FROM codex_managed WHERE member_id=?').get(target.id),
         'MANAGED_RECEIVER', '先停用该会话的 Codex 托管');
+      this.checkTransfer(target.id);
       this.db.prepare('DELETE FROM members WHERE id=?').run(target.id);
       this.event('session_unregistered', null, target.provider, {
         memberId: target.id, role: target.role, sessionId: target.session_id, sessionName: target.session_name,
@@ -656,7 +670,7 @@ export class Channel {
     }
     requireValue(!this.db.prepare(`SELECT 1 FROM members WHERE id IN (?,?) AND archived_at IS NOT NULL`)
       .get(senderMemberId, recipientMemberId), 'SESSION_ARCHIVED', '消息涉及已归档的 Worker，请先恢复该成员');
-    const pending = this.db.prepare("SELECT count(*) AS n FROM messages WHERE status IN ('pending','inflight')").get().n;
+    const pending = this.db.prepare("SELECT count(*) AS n FROM messages WHERE status IN ('pending','inflight','held')").get().n;
     requireValue(pending < this.policy.maxPending, 'QUEUE_FULL', '待处理消息已达上限，请检查消费者');
     const id = randomUUID();
     const now = this.clock();
@@ -676,9 +690,14 @@ export class Channel {
     return this.tx(() => {
       const endpoint = this.owner(owner);
       requireValue(input.kind !== 'reply', 'INVALID_INPUT', '关联回复请使用 reply，确保回复和确认原请求原子完成');
-      requireValue(typeof input.key !== 'string' || !input.key.startsWith('reply:'),
-        'RESERVED_KEY', 'reply: 前缀保留给关联回复');
-      return this.insert(this.validateEnvelope(endpoint, input));
+      requireValue(typeof input.key !== 'string' || !/^(reply|dispatch):/.test(input.key),
+        'RESERVED_KEY', 'reply: 和 dispatch: 前缀保留给内部操作');
+      const msg=this.insert(this.validateEnvelope(endpoint, input));
+      if (!msg.duplicate && msg.kind==='request' && endpoint.role==='leader' && msg.recipient_role==='worker' &&
+          !input.taskId && !input.parentMessageId &&
+          !this.db.prepare('SELECT 1 FROM codex_managed WHERE member_id=?').get(msg.recipient_member_id))
+        this.tasks.create(endpoint,{},msg);
+      return msg;
     });
   }
   broadcast(owner, { key, subject, body }) {
@@ -717,16 +736,20 @@ export class Channel {
     this.db.prepare(`UPDATE messages SET status=?, available_at=?, lease_token=NULL, lease_owner=NULL,
       lease_until=NULL, handling_deadline=NULL, last_error=? WHERE id=?`)
       .run(dead ? 'dead' : 'pending', available, reason, row.id);
-    this.event(dead ? 'dead' : 'retry', row.id, row.recipient, { reason, attempts: row.attempts });
+    const state = this.tasks.delivery(row,dead?'dead':'retry',{reason,attempt:row.attempts});
+    if (state?.state!=='uncertain') this.event(dead ? 'dead' : 'retry', row.id, row.recipient, { reason, attempts: row.attempts });
   }
-  settle() {
+  settle(eligible = null) {
     const now = this.clock();
+    this.tasks.expire(now,eligible);
     const expired = this.db.prepare(`SELECT * FROM messages WHERE
       ((status IN ('pending','inflight') AND expires_at<=?) OR (status='inflight' AND lease_until<=?))
       AND NOT EXISTS(SELECT 1 FROM codex_runs WHERE message_id=messages.id AND finished_at IS NULL)`).all(now, now);
-    for (const row of expired) this.retry(row, row.expires_at <= now ? 'MESSAGE_EXPIRED' : 'LEASE_EXPIRED');
+    for (const row of expired) {
+      if (!eligible || eligible(row)) this.retry(row, row.expires_at <= now ? 'MESSAGE_EXPIRED' : 'LEASE_EXPIRED');
+    }
   }
-  receive(owner, expectedMessageId = null) {
+  receive(owner, expectedMessageId = null, expectedAttempt = null) {
     return this.tx(() => {
       const endpoint = this.owner(owner);
       requireValue(!this.db.prepare('SELECT 1 FROM codex_managed WHERE member_id=?').get(endpoint.id),
@@ -737,13 +760,15 @@ export class Channel {
       const active = this.db.prepare("SELECT id FROM messages WHERE recipient_member_id=? AND status='inflight'").get(endpoint.id);
       if (active) return null;
       const row = this.db.prepare(`SELECT * FROM messages WHERE recipient_member_id=? AND status='pending' AND available_at<=?
-        ORDER BY created_at,rowid LIMIT 1`).get(endpoint.id, this.clock());
-      if (!row || (expectedMessageId !== null && row.id !== expectedMessageId)) return null;
+        ORDER BY ${inboxOrder(this)} LIMIT 1`).get(endpoint.id, this.clock());
+      if (!row || (expectedMessageId !== null && row.id !== expectedMessageId) ||
+        (expectedAttempt !== null && row.attempts + 1 !== expectedAttempt)) return null;
       const now = this.clock();
       this.db.prepare(`UPDATE messages SET status='inflight',attempts=attempts+1,lease_owner=?,lease_token=?,
         lease_until=?,handling_deadline=?,recipient_session_id=? WHERE id=?`).run(owner, randomUUID(),
         Math.min(now + this.policy.leaseMs, now + this.policy.maxHandlingMs, row.expires_at),
         Math.min(now + this.policy.maxHandlingMs, row.expires_at), endpoint.session_id, row.id);
+      this.tasks.delivery(row,'claimed',{attempt:row.attempts+1});
       this.event('claimed', row.id, endpoint.provider,
         { attempt: row.attempts + 1, memberId: endpoint.id, sessionId: endpoint.session_id, sessionName: endpoint.session_name }, endpoint.id);
       return this.get(row.id);
@@ -816,11 +841,13 @@ export class Channel {
     }
     return row;
   }
-  renew(owner, id, token) {
+  renew(owner, id, token, { progress = false } = {}) {
     return this.tx(() => {
       const row = this.claim(this.owner(owner), owner, id, token);
-      const until = Math.min(this.clock() + this.policy.leaseMs, row.handling_deadline);
-      this.db.prepare('UPDATE messages SET lease_until=? WHERE id=?').run(until, id);
+      const now = this.clock();
+      const deadline = progress ? Math.min(row.expires_at, now + this.policy.maxHandlingMs) : row.handling_deadline;
+      const until = Math.min(now + this.policy.leaseMs, deadline);
+      this.db.prepare('UPDATE messages SET lease_until=?,handling_deadline=? WHERE id=?').run(until, deadline, id);
       return { id, leaseUntil: until };
     });
   }
@@ -871,7 +898,9 @@ export class Channel {
       }
       const row = this.claim(endpoint, owner, id, token);
       this.markAcked(row);
-      return this.insert(envelope);
+      const reply=this.insert(envelope);
+      this.tasks.delivery(row,'reply',reply);
+      return reply;
     });
   }
   nack(owner, id, token, reason) {

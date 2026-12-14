@@ -1,13 +1,19 @@
 {
   "name": "agent-channel",
-  "version": "0.2.0",
+  "version": "0.8.0",
   "description": "A local, durable collaboration channel for Pi, Codex, and other agent harnesses",
   "private": true,
   "type": "module",
   "engines": { "node": ">=24.0.0" },
   "bin": { "agent-channel": "./cli.mjs" },
+  "exports": { ".": "./adapter.mjs", "./core": "./channel.mjs" },
   "scripts": {
     "test": "node --test test/*.test.mjs",
+    "test:web-browser": "node --test test/web-browser.test.mjs",
+    "web:update": "node web-ui.mjs update",
+    "web:rollback": "node web-ui.mjs rollback",
+    "web:status": "node web-ui.mjs status",
+    "build:desktop": "node build-desktop-plugin.mjs",
     "test:codex-host": "node --test test/codex-host.test.mjs",
     "test:pi-runtime": "node --test test/pi-runtime.test.mjs",
     "test:pi-codex-runtime": "node --test test/pi-codex-runtime.test.mjs",
@@ -16,24 +22,30 @@
   "keywords": ["agent-channel", "pi-package", "codex", "agents", "messaging"],
   "pi": {
     "extensions": ["./.pi/extensions/agent-channel.ts"],
-    "skills": ["./skills"]
+    "skills": []
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
-    "@earendil-works/pi-coding-agent": "*"
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*"
   },
   "files": [
     ".pi/extensions/agent-channel.ts",
-    "*.mjs",
+    "adapter.mjs", "channel.mjs", "cli.mjs", "tasks.mjs", "maintenance.mjs",
+    "managed-codex.mjs", "project-registry.mjs", "pi-adapter.mjs", "pi-indicator.mjs",
+    "codex-supervisor.mjs", "web.mjs", "web-assets.mjs", "web-ui.mjs",
     "config.json",
     "public/",
-    "skills/",
-    "test/",
     "README.md",
     "CONTRIBUTING.md",
     "SECURITY.md",
     "CHANGELOG.md",
-    "AGENTS.md",
-    "docs/"
+    "docs/architecture.md",
+    "docs/STATUS.md",
+    "docs/acceptance.md",
+    "docs/installation.md",
+    "skills/agent-channel/",
+    "docs/operations.md",
+    "docs/pi-zentui-status.md"
   ]
 }

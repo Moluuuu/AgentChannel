@@ -1,12 +1,11 @@
 import { createServer } from 'node:http';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, realpathSync, watch } from 'node:fs';
 import { basename, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { dashboardAssets } from './web-assets.mjs';
 import { Channel, ChannelError } from './channel.mjs';
 import { ManagedCodex } from './managed-codex.mjs';
 import { listProjects, projectById } from './project-registry.mjs';
 
-const publicRoot = fileURLToPath(new URL('./public/', import.meta.url));
 const staticFiles = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
   ['/index.html', ['index.html', 'text/html; charset=utf-8']],
@@ -57,7 +56,7 @@ function safeMessage(row) {
   };
 }
 
-function snapshot(project) {
+function snapshot(project, desktop, selectedTask, participant) {
   if (!project.available) return {
     project: { id: project.id, name: project.name, databaseAvailable: false, available: false },
     members: [],
@@ -73,6 +72,7 @@ function snapshot(project) {
   try {
     channel.db.exec('BEGIN');
     const state = channel.status();
+    const bindings = new Map((desktop?.deliveryStatus?.(project.id, channel) ?? []).map(item => [item.member, item]));
     const managed = state.schemaVersion >= 4 ? new ManagedCodex(channel).status() : { members: [], active: [], interrupts: [], controller: null };
     const controllerOnline = Boolean(managed.controller && channel.clock() - managed.controller.heartbeat_at < channel.policy.endpointTtlMs);
     const priorities = channel.db.prepare(`SELECT rowid AS cursor,* FROM messages WHERE kind='request' AND status IN ('pending','inflight','dead')
@@ -84,8 +84,18 @@ function snapshot(project) {
         if (row) history.set(id, row);
       }
     }
-    const tasks = [...history.values()].sort((a, b) => b.created_at - a.created_at || b.cursor - a.cursor);
+    const board=channel.tasks.list().map(({instructions,evidence,...rest})=>rest);
+    const detail=selectedTask && board.some(t=>t.id===selectedTask) ? channel.tasks.show(selectedTask) : null;
+    if (selectedTask || participant) {
+      const rows=selectedTask ? channel.db.prepare('SELECT rowid AS cursor,* FROM messages WHERE task_id=?').all(selectedTask)
+        : channel.db.prepare(`SELECT rowid AS cursor,* FROM messages WHERE broadcast_id IS NULL AND
+          (sender_member_id=? OR recipient_member_id=?) ORDER BY rowid DESC LIMIT 200`).all(participant,participant);
+      for (const row of rows) history.set(row.id,row);
+    }
+    const messages = [...history.values()].sort((a, b) => b.created_at - a.created_at || b.cursor - a.cursor);
     const members = state.members.map(member => {
+      const pi=member.provider==='pi' && member.online && channel.schemaVersion>=6 ?
+        channel.db.prepare('SELECT busy,checked_at FROM worker_connection WHERE member_id=?').get(member.id) : null;
       const control = managed.members.find(item => item.member_id === member.id);
       const run = managed.active.find(item => item.member_id === member.id);
       return {
@@ -94,8 +104,10 @@ function snapshot(project) {
         role: member.role,
         sessionId: member.session_id,
         sessionName: member.session_name,
-        model: member.model,
+        model: bindings.get(member.id)?.activity?.model ?? member.model,
         online: member.online,
+        piBusy:pi?.checked_at && channel.clock()-pi.checked_at<channel.policy.endpointTtlMs ? Boolean(pi.busy) : null,
+        desktop: bindings.get(member.id),
         archivedAt: member.archived_at,
         heartbeatAt: member.heartbeat_at,
         createdAt: member.created_at,
@@ -109,7 +121,8 @@ function snapshot(project) {
       project: { id: project.id, name: project.name, databaseAvailable: true, available: true },
       members,
       queue: state.queue,
-      messages: tasks.map(safeMessage),
+      messages: messages.map(safeMessage),
+      tasks: board, task: detail, schemaVersion: state.schemaVersion,
       controllerOnline,
       interrupts: managed.interrupts.map(row => ({
         correctionId: row.correction_id, targetId: row.target_id, memberId: row.member_id,
@@ -133,8 +146,10 @@ function snapshot(project) {
   } finally { channel.close(); }
 }
 
-export function createWebServer({ hubRoot = process.cwd(), port = 4173, desktop = null } = {}) {
+export function createWebServer({ hubRoot = process.cwd(), port = 4173, desktop = null, health = null } = {}) {
   const hub = realpathSync(hubRoot);
+  const resolveAsset = dashboardAssets(desktop ? hub : null);
+  const streams = new Set();
   const server = createServer((req, res) => {
     const host = (req.headers.host ?? '').toLowerCase();
     if (!/^(localhost|127\.0\.0\.1)(:\d+)?$/.test(host)) return send(res, 403, { error: 'LOCAL_HOST_ONLY' });
@@ -162,6 +177,20 @@ export function createWebServer({ hubRoot = process.cwd(), port = 4173, desktop 
       } finally { channel?.close(); }
     }
 
+    const retry = /^\/api\/projects\/([a-f0-9]{16})\/desktop\/retry\/([a-f0-9-]{36})$/.exec(url.pathname);
+    if (desktop && retry && req.method === 'POST') {
+      if (req.headers.origin !== `http://${host}`) return send(res,403,{error:'SAME_ORIGIN_REQUIRED'});
+      try {
+        const project = projectById(retry[1], hub);
+        if (!project?.available) return send(res,404,{error:'PROJECT_NOT_FOUND'});
+        const attempt = url.searchParams.get('attempt'), updated = url.searchParams.get('updated');
+        if (!/^\d+$/.test(attempt) || !/^\d+$/.test(updated)) return send(res,400,{error:'INVALID_INPUT'});
+        return send(res,200,desktop.requestRetry(project,retry[2],Number(attempt),Number(updated)));
+      } catch (error) {
+        if (error instanceof ChannelError) return send(res,409,{error:error.code,message:error.message});
+        return send(res,503,{error:'WAKE_RETRY_FAILED',message:'无法核实当前投递，请刷新。'});
+      }
+    }
     const control = /^\/api\/projects\/([a-f0-9]{16})\/desktop$/.exec(url.pathname);
     if (desktop && control) {
       const id = control[1];
@@ -185,6 +214,47 @@ export function createWebServer({ hubRoot = process.cwd(), port = 4173, desktop 
       res.writeHead(204, baseHeaders);
       return res.end();
     }
+    if (url.pathname === '/api/health' && health) {
+      try { return send(res,200,health()); }
+      catch { return send(res,503,{error:'HUB_HEALTH_UNAVAILABLE'}); }
+    }
+    const changes = /^\/api\/projects\/([a-f0-9]{16})\/changes$/.exec(url.pathname);
+    if (desktop && changes) {
+      if (req.headers.origin && req.headers.origin !== `http://${host}`) return send(res,403,{error:'SAME_ORIGIN_REQUIRED'});
+      if (streams.size>=32) return send(res,503,{error:'STREAM_LIMIT'});
+      const watchers=[];
+      let pending;
+      try {
+        const project=projectById(changes[1],hub);
+        if (!project?.available) return send(res,404,{error:'PROJECT_NOT_FOUND'});
+        // Send an invalidation only. The client fetches its selected project's normal read-only snapshot.
+        const subscribe=(root,pattern)=>{
+          const watcher=watch(join(root,'.agent-channel'),(_,file)=>{
+            if (pending || !pattern.test(file)) return;
+            pending=setTimeout(()=>{
+              pending=null;
+              if (!res.writableNeedDrain) res.write('data: changed\n\n');
+            },350);
+          });
+          watcher.on('error',()=>res.end());
+          watchers.push(watcher);
+        };
+        subscribe(project.root,/^channel\.sqlite(?:-wal)?$/);
+        subscribe(hub,/^(dashboard-projects\.json|desktop-relay\.sqlite)$/);
+        res.writeHead(200,{...baseHeaders,'Content-Type':'text/event-stream'});
+        res.write(': ready\n\n');
+        streams.add(res);
+        res.once('close',()=>{
+          clearTimeout(pending);
+          streams.delete(res);
+          for (const watcher of watchers) watcher.close();
+        });
+        return;
+      } catch {
+        for (const watcher of watchers) watcher.close();
+        return send(res,503,{error:'EVENTS_UNAVAILABLE'});
+      }
+    }
     if (url.pathname === '/api/projects') {
       try {
         const projects = listProjects(hub).map(project => ({
@@ -200,18 +270,20 @@ export function createWebServer({ hubRoot = process.cwd(), port = 4173, desktop 
       try {
         const project = projectById(match[1], hub);
         if (!project) return send(res, 404, { error: 'PROJECT_NOT_FOUND' });
-        return send(res, 200, snapshot(project));
+        return send(res, 200, snapshot(project, desktop, url.searchParams.get('task'), url.searchParams.get('member')));
       } catch (error) { return send(res, 503, { error: error.code ?? 'SNAPSHOT_FAILED', message: error.message }); }
     }
     const asset = staticFiles.get(url.pathname);
     if (!asset) return send(res, 404, { error: 'NOT_FOUND' });
     try {
-      const data = readFileSync(join(publicRoot, asset[0]));
-      res.writeHead(200, { ...baseHeaders, 'Content-Type': asset[1], 'Content-Length': data.length });
+      const {revision,content} = resolveAsset(asset[0],url.searchParams.get('ui'));
+      const data = Buffer.from(content);
+      res.writeHead(200, { ...baseHeaders, 'Content-Type': asset[1], 'Content-Length': data.length, 'X-Agent-Channel-UI':revision });
       return res.end(data);
-    } catch { return send(res, 500, { error: 'ASSET_READ_FAILED' }); }
+    } catch { return send(res, url.searchParams.has('ui') ? 404 : 500, { error: 'ASSET_READ_FAILED' }); }
   });
   server.maxHeadersCount = 32;
+  server.endStreams = () => { for (const stream of streams) stream.end(); };
   server.requestTimeout = 5000;
   server.headersTimeout = 6000;
   return server;

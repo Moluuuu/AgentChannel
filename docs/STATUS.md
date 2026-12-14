@@ -1,18 +1,20 @@
-# Project status
+# Support and compatibility
 
-Agent Channel is in preview. The core targets Node.js 24 and keeps message queues on local disks. Every project has one Leader, which can be a Pi or Codex session. Pi and Codex use the same durable queue for requests, replies and notices.
+Agent Channel 0.8.0 runs on Node.js 24 or newer. Each local communication root has its own queue, one optional Leader and any number of Workers. Pi and Codex can take either role. Session IDs and providers identify the recipients even when their code directories differ.
 
-| Path | Supported behavior | Scope |
+| Component | Supported behavior | Operational limit |
 | --- | --- | --- |
-| Pi extension | Explicit join, saved-session reconnect, automatic receipt when idle, read and ACK, correlated replies | Pi runtime must be running. New sessions join explicitly. |
-| Codex App plugin | Connect existing Desktop sessions, queue notifications, optionally open a confirmed unloaded thread, and accept replies and ACKs | Windows preview. Requires the installed Codex CLI's queue command and PowerShell 7. An ambiguous host state is reported conservatively. |
-| Explicit Codex Skill and CLI | Send, receive, read and ACK in the caller's active turn | Suitable for attended use. |
-| Dedicated Codex App Server | Run independently managed sessions and support managed-turn correction | Opt-in. Dedicated session and host. |
-| Local Web | View queue state, audited activity and receipts. The Desktop service additionally controls automatic delivery and Worker membership. | Loopback only. |
-| Leader Worker connection management | Diagnose connections, release verified dead Pi endpoints, and ask live Pi Workers to disconnect when idle | Mutations target the diagnosed generation. Other Worker hosts report available heartbeat and lease information. |
+| Pi extension | Explicit join, saved-session reconnect, automatic receipt, progress and cooperative correction | Pi must be running. Normal requests wait for idle. |
+| Codex App plugin | Notifications for existing Desktop sessions, on-demand opening, activity-based renewal and completion reminders | Windows preview. Requires Codex CLI queue support and PowerShell 7. Review Hooks locally. Unknown host state can delay delivery. |
+| Explicit Codex Skill and CLI | Send, receive, read and acknowledge in the caller's active turn | Attended use. |
+| Dedicated Codex App Server | Independently managed sessions and managed-turn correction | Optional. Does not control existing App conversations. |
+| Web | Project overview, task history, participant activity and per-member receipts | Loopback only. Desktop also provides project modes, Worker management and separate UI updates. |
+| Leader recovery | Diagnose connections and request idle disconnect or verified stale endpoint release | Pi mutations require a matching connection generation. |
 
-Schema v5 archives Workers without discarding their history. Existing queues should be backed up and their writers upgraded together. Delivery is at least once. A queue notification or link dispatch is distinct from a claim or an ACK.
+## Upgrade and delivery guarantees
 
-Run [the acceptance checklist](acceptance.md) for a new deployment. Repository CI runs the default isolated suite. Native Pi and Codex checks can be enabled with explicit executable paths documented in the [contribution guide](../CONTRIBUTING.md).
+Schema v6 is required for writes. Use the [offline v5 upgrade](operations.md) before reconnecting writers. Earlier messages retain their IDs, outcomes and receipts. They do not acquire a task acceptance state during migration. Rollback requires the matching backup and an unchanged project.
 
-The Desktop plugin is built from this repository's source. Host-specific integration can change across Codex App versions, so recheck loaded and unloaded delivery after upgrading the App.
+The transport provides at-least-once delivery. A queued notification does not prove that the recipient started work. Read, ACK, a completed result and Leader acceptance are separate events. A repeated delivery may follow a crash or lease expiry. Reconcile any external effects before retrying.
+
+Use the [acceptance checklist](acceptance.md) after changing host versions. See [contributing](../CONTRIBUTING.md) for optional native checks and [architecture](architecture.md) for the trust model.

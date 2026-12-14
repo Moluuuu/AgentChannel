@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Channel } from '../channel.mjs';
+import { listProjects } from '../project-registry.mjs';
 import { launchPi, piTool as tool, waitFor } from './helpers/pi-rpc.mjs';
 
 const piCli = process.env.AGENT_CHANNEL_TEST_PI_CLI;
@@ -36,7 +37,9 @@ test('原生 Pi 正常退出立即释放；恢复同一文件在正常或异常�
   try {
     const original = await start();
     assert.equal(member(), undefined);
+    assert.deepEqual(listProjects(home), []);
     await original.prompt(`/channel connect leader --project "${project}"`);
+    assert.deepEqual(listProjects(home).map(p=>p.root),[channel.root]);
     assert.equal(member().online, true);
     const memberId = member().id;
     await original.close({ graceful: true });
@@ -75,6 +78,9 @@ test('两个原生 Pi 进程完成重投与回执，Worker 在活跃轮次结束
   mkdirSync(home);
   const peers = [];
   let channel, workerId;
+  let interrupted;
+  const modelStarted=Promise.withResolvers();
+  const modelAborted=Promise.withResolvers();
   const turnHasStarted = Promise.withResolvers();
   const allowTurnToFinish = Promise.withResolvers();
   const model = createServer(async (req, res) => {
@@ -93,7 +99,12 @@ test('两个原生 Pi 进程完成重投与回执，Worker 在活跃轮次结束
     let call;
     if (incoming) {
       const [, id, kind, attempt] = incoming;
-      if (kind !== 'request' || attempt !== '1') {
+      if (id===interrupted) {
+        res.on('close',modelAborted.resolve);
+        modelStarted.resolve();
+        return;
+      }
+      if (kind !== 'request' || attempt !== '1' || text.includes('switch direction')) {
         if (!result) call = tool('read', { id });
         if (result === 'agent_channel_read') call = kind === 'request'
           ? tool('reply', { id, outcome: 'completed', body: 'Pi worker received the request' }) : tool('ack', { id });
@@ -150,12 +161,27 @@ test('两个原生 Pi 进程完成重投与回执，Worker 在活跃轮次结束
     assert.equal(reply.outcome, 'completed');
     assert.ok(reply.read_at);
     assert.equal(reply.status, 'acked');
+    const leaderOwner = channel.db.prepare("SELECT owner FROM members WHERE role='leader'").get().owner;
+    const task=input=>channel.tasks.command(leaderOwner,input);
+    const job=task({action:'create',key:'correction',title:'Pi correction',body:'Hold until corrected',worker:workerId});
+    interrupted=job.message;
+    const aborted=waitFor(worker.events,'agent_end');
+    await Promise.race([modelStarted.promise,aborted.then(()=>assert.fail('Worker did not reach model'))]);
+    const {id,revision,message,attempt}=task({action:'show',id:job.id});
+    task({action:'correct',id,revision,message,attempt,reason:'switch direction'});
+    await aborted;
+    const resumed=waitFor(worker.events,'agent_end');
+    await Promise.race([modelAborted.promise,resumed.then(()=>assert.fail('Old model stream still open'))]);
+    await resumed;
+    const corrected=task({action:'show',id});
+    assert.equal(channel.get(interrupted).status,'superseded');
+    assert.equal(corrected.state,'review');
+    assert.equal(channel.get(corrected.result).reply_to,corrected.message);
     const finishedWork = waitFor(worker.events, 'agent_end');
     await worker.prompt('Hold the Worker turn for connection control');
     await Promise.race([turnHasStarted.promise, finishedWork.then(() => {
       throw new Error('The Worker turn ended before reaching the test model');
     })]);
-    const leaderOwner = channel.db.prepare("SELECT owner FROM members WHERE role='leader'").get().owner;
     const diagnosis = channel.workerConnection(leaderOwner, { action: 'diagnose', memberId: workerId });
     assert.equal(diagnosis.processState, 'alive');
     channel.workerConnection(leaderOwner, { action: 'request-disconnect', memberId: workerId,

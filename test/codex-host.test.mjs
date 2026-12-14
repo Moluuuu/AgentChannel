@@ -214,7 +214,8 @@ async function connectPi(root) {
     appendEntry: (_, error) => { adapterError = error; },
     sendMessage: message => injected.push(message),
   };
-  const types = { Object: x => x, String: () => ({}), Literal: x => x, Union: x => x, Optional: x => x };
+  const types = { Object: x => x, String: () => ({}), Array: x => [x], Integer: () => ({}),
+    Literal: x => x, Union: x => x, Optional: x => x };
   const adapter = installPiAdapter(pi, types, { setTimer: () => null });
   await command.handler('connect worker', {
     sessionManager: { getCwd: () => root, getSessionId: () => 'pi-fixture-worker', getSessionName: () => 'Pi Worker' },

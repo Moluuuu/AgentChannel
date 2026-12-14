@@ -3,14 +3,15 @@ import { EventEmitter, once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
-export const extension = fileURLToPath(new URL('../../.pi/extensions/agent-channel.ts', import.meta.url));
+export const extension = process.env.AGENT_CHANNEL_TEST_PI_EXTENSION ??
+  fileURLToPath(new URL('../../.pi/extensions/agent-channel.ts', import.meta.url));
 export const waitFor = (events, event, timeout = 16_000) =>
   once(events, event, { signal: AbortSignal.timeout(timeout) }).then(([value]) => value);
 
 export function launchPi(piCli, project, home, tools = 'agent_channel_send,agent_channel_read,agent_channel_reply,agent_channel_ack', { session } = {}) {
   const child = spawn(process.execPath, [piCli, '--mode', 'rpc', '--approve', ...(session ? ['--session', session] : ['--no-session']),
     '--model', 'fixture/smoke', '--no-extensions', '--extension', extension, '--tools', tools], {
-    cwd: project, env: { ...process.env, PI_CODING_AGENT_DIR: home }, windowsHide: true,
+    cwd: project, env: { ...process.env, PI_CODING_AGENT_DIR: home, AGENT_CHANNEL_DESKTOP_DATA: home }, windowsHide: true,
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   const events = new EventEmitter();

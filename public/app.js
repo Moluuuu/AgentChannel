@@ -2,7 +2,8 @@ const state = {
   projects: [],
   snapshot: null,
   projectId: null,
-  mode: 'overview',
+  mode: 'overview', layout: 'board', historyOpen: false,
+  expanded: new Set(), breakdown: null,
   taskId: null,
   showIdentity: false,
   showArchived: false,
@@ -48,7 +49,7 @@ const providerNames = { codex: 'Codex', pi: 'Pi' };
 const roleNames = { leader: 'Leader', worker: 'Worker' };
 const kindNames = { request: '协作请求', reply: '关联回复', notice: '通知' };
 const outcomeNames = { completed: '已完成', blocked: '有阻塞', failed: '失败' };
-const statusNames = { pending: '待领取', inflight: '已领取 · 待确认', acked: '已确认', dead: '投递失败' };
+const statusNames = { pending:'待领取', inflight:'已领取 · 待确认', acked:'已确认', dead:'投递失败', held:'暂缓', superseded:'已停止投递' };
 const eventNames = {
   connected: 'session 已连接', disconnected: 'session 已断开', queued: '消息已入队', claimed: '消息已领取',
   acked: '消息已确认', retry: '消息进入重试', dead: '投递进入失败队列', broadcasted: '项目公告已发布',
@@ -95,6 +96,7 @@ function setProjects(projects) {
   const current = projects.find(project => project.id === state.projectId);
   if (!current) {
     state.projectId = projects[0]?.id ?? null;
+    resetOverview();
     state.snapshot = null;
     state.showArchived = false;
   }
@@ -122,51 +124,71 @@ function countFor(memberId, status) {
   return state.snapshot?.queue.find(item => item.recipient_member_id === memberId && item.status === status)?.count ?? 0;
 }
 
-function addNavButton({ mode, title, subtitle, avatar, trailing, memberId = null, provider = null }) {
-  const button = el('button', `nav-item${avatar ? ' nav-item-has-avatar' : ''}`);
+const icons = {
+  overview: 'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
+  tasks: 'M3 4h18v16H3zM9 4v16M15 4v16M5.5 8h1M11.5 12h1M17.5 8h1',
+  room: 'M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-9l-5 4v-4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM8 9h8M8 13h5',
+  leader: 'M3 6l5 4 4-6 4 6 5-4-2 10H5zM6 20h12',
+  next: 'M9 6l6 6-6 6',
+  check: 'M5 12l5 5L20 7',
+  alert: 'M12 8v5m0 3v.1M12 2a10 10 0 1 0 0 20 10 10 0 1 0 0-20Z',
+  review: 'M8 5H5v16h14V5h-3M9 3h6v4H9zM8 13l3 3 5-5',
+  history: 'M3 11a9 9 0 1 1 2 7M3 5v6h6M12 7v6l3 2',
+};
+
+function svgElement(tag, attrs) {
+  const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
+  return node;
+}
+
+function icon(name) {
+  const svg = svgElement('svg', { viewBox:'0 0 24 24', 'aria-hidden':true });
+  svg.append(svgElement('path', { d:icons[name] }));
+  return svg;
+}
+
+function action(style, text, click) {
+  const button = el('button', style, text);
+  button.type = 'button';
+  button.addEventListener('click', click);
+  return button;
+}
+
+const views = { overview:'项目概览', tasks:'任务看板', room:'项目群聊' };
+
+function navButton(mode, title, item) {
+  const button = el('button', 'nav-item');
   button.type = 'button';
   button.dataset.mode = mode;
-  if (memberId) button.dataset.memberId = memberId;
-  button.setAttribute('aria-current', mode === state.mode && (mode !== 'agent' || memberId === state.agent) ? 'page' : 'false');
-  if (avatar) {
-    const avatarClass = provider === 'codex' ? 'codex-avatar' : provider === 'pi' ? 'pi-avatar' : '';
-    button.append(el('span', `nav-avatar${avatarClass ? ` ${avatarClass}` : ''}`, avatar));
-  }
-  const copy = el('span', 'nav-copy');
-  copy.append(el('strong', '', title), el('small', '', subtitle));
-  button.append(copy);
-  if (trailing) button.append(trailing);
+  const selected = mode === state.mode && (!item || item.id === state.agent);
+  button.setAttribute('aria-current', selected ? 'page' : 'false');
+  if (item) {
+    button.dataset.memberId = item.id;
+    const dot = el('span', 'nav-presence' + (item.online ? ' online' : ''));
+    dot.setAttribute('aria-label', presenceLabel(item));
+    button.title = title + ' · ' + presenceLabel(item);
+    button.append(dot);
+  } else button.append(icon(mode));
+  button.append(el('span', 'nav-copy', title));
+  if (item?.role === 'leader') button.append(icon('leader'));
   return button;
 }
 
 function renderSidebar() {
-  nodes.conversationList.replaceChildren();
-  nodes.memberList.replaceChildren();
-  nodes.conversationList.append(addNavButton({ mode: 'overview', title: '项目概览' }));
-  nodes.conversationList.append(addNavButton({ mode: 'tasks', title: '任务记录' }));
-  nodes.conversationList.append(addNavButton({ mode: 'room', title: '项目群聊' }));
-
-  const allMembers = state.snapshot?.members ?? [];
-  const archivedCount = allMembers.filter(item => item.archivedAt != null).length;
-  if (!archivedCount) state.showArchived = false;
-  nodes.archiveFilter.hidden = archivedCount === 0;
-  nodes.archiveFilter.textContent = `已归档 (${archivedCount})`;
+  nodes.conversationList.replaceChildren(...Object.entries(views).map(([mode,title]) => navButton(mode,title)));
+  const members = state.snapshot?.members ?? [];
+  const archived = members.filter(item => item.archivedAt != null).length;
+  if (!archived) state.showArchived = false;
+  nodes.archiveFilter.hidden = !archived;
+  nodes.archiveFilter.textContent = state.showArchived ? '返回成员' : '已归档 ' + archived;
   nodes.archiveFilter.setAttribute('aria-pressed', String(state.showArchived));
-  nodes.memberList.setAttribute('aria-label', state.showArchived ? '已归档成员' : '项目成员');
-  const members = allMembers.filter(item => (item.archivedAt != null) === state.showArchived)
-    .sort((a, b) => Number(b.role === 'leader') - Number(a.role === 'leader'));
-  for (const item of members) {
-    const trailing = el('span', 'nav-trailing');
-    const presence = el('span', `nav-presence${item.online || (item.managed && state.snapshot.controllerOnline && !item.hostError) ? ' online' : ''}`);
-    presence.title = presenceLabel(item);
-    presence.setAttribute('aria-label', presenceLabel(item));
-    trailing.append(presence);
-    const pending = countFor(item.id, 'pending') + countFor(item.id, 'inflight') + countFor(item.id, 'dead');
-    if (pending && item.archivedAt == null) trailing.append(el('span', 'nav-count', pending));
-    nodes.memberList.append(addNavButton({ mode: 'agent', memberId: item.id, provider: item.provider,
-      title: item.sessionName, subtitle: `${roleNames[item.role] ?? item.role} · ${providerNames[item.provider] ?? item.provider}`,
-      avatar: (providerNames[item.provider] ?? item.provider).toUpperCase().slice(0, 2), trailing }));
-  }
+  const label = state.showArchived ? '已归档成员' : '项目成员';
+  $('.member-section-label').textContent = label;
+  nodes.memberList.setAttribute('aria-label', label);
+  const visible = members.filter(item => (item.archivedAt != null) === state.showArchived)
+    .sort((a,b) => Number(b.role === 'leader') - Number(a.role === 'leader') || Number(b.online) - Number(a.online));
+  nodes.memberList.replaceChildren(...visible.map(item => navButton('agent',item.sessionName,item)));
   requestAnimationFrame(updateMemberScroll);
 }
 
@@ -213,31 +235,149 @@ function chooseMessage(id) {
   if (state.selectedId) nodes.close.focus();
 }
 
-function createMessageCard(message) {
-  const senderName = memberLabel(message.senderMemberId, message.sender);
-  const recipientName = memberLabel(message.recipientMemberId, message.recipient);
-  const card = el('article', `message-row${message.senderMemberId === state.agent ? ' outgoing' : ''}`);
-  card.tabIndex = 0;
-  card.setAttribute('role', 'button');
-  card.setAttribute('aria-pressed', state.selectedId === message.id ? 'true' : 'false');
-  card.setAttribute('aria-label', `${senderName} 发给 ${recipientName}：${message.subject}`);
-  card.addEventListener('click', () => chooseMessage(message.id));
-  card.addEventListener('keydown', event => {
-    if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); chooseMessage(message.id); }
+// Messages are untrusted text. Only construct the presentation elements below.
+function inlineText(node, text, emphasis = true) {
+  const tokens = emphasis ? /\x60([^\x60\n]+)\x60|\*\*([^*\n]+)\*\*/g : /\x60([^\x60\n]+)\x60/g;
+  let from = 0;
+  for (const match of text.matchAll(tokens)) {
+    node.append(text.slice(from,match.index));
+    if (match[1]) node.append(el('code','',match[1]));
+    else node.append(inlineText(el('strong'),match[2],false));
+    from = match.index + match[0].length;
+  }
+  node.append(text.slice(from));
+  return node;
+}
+
+function formatReport(text) {
+  const body = el('div','message-body');
+  const lines = text.split(/\r?\n/);
+  let list;
+  for (let i=0; i<lines.length; i++) {
+    const line = lines[i].trim();
+    const bullet = line.match(/^([-+*]|\d+[.)])\s+(.+)/);
+    if (bullet) {
+      const tag = /^\d/.test(bullet[1]) ? 'ol' : 'ul';
+      if (list?.localName !== tag) {
+        list = el(tag);
+        if (tag === 'ol') list.start = parseInt(bullet[1],10);
+        body.append(list);
+      }
+      list.append(inlineText(el('li'),bullet[2]));
+      continue;
+    }
+    list = null;
+    if (!line) continue;
+    const heading = line.match(/^(#{1,6})\s+(.+)/);
+    if (heading) body.append(inlineText(el(heading[1].length <= 2 ? 'h3' : 'h4'),heading[2]));
+    else if (/^\x60{3}/.test(line)) {
+      const start = i+1;
+      while (++i < lines.length && !/^\s*\x60{3}\s*$/.test(lines[i])) {}
+      body.append(el('pre','',lines.slice(start,i).join('\n')));
+    } else if (/^(-{3,}|\*{3,})$/.test(line)) body.append(el('hr'));
+    else if (line.startsWith('> ')) body.append(inlineText(el('blockquote'),line.slice(2)));
+    else if (line.includes('|') && /^\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?$/.test(lines[i+1]?.trim() ?? '')) {
+      const table = el('table');
+      const addRow = (row,tag) => {
+        const tr = el('tr');
+        for (const value of row.replace(/^\||\|$/g,'').split('|'))
+          tr.append(inlineText(el(tag),value.trim()));
+        table.append(tr);
+      };
+      addRow(line,'th');
+      i++;
+      while (lines[i+1]?.includes('|')) addRow(lines[++i].trim(),'td');
+      const scroller = el('div','table-wrap');
+      scroller.append(table);
+      body.append(scroller);
+    } else body.append(inlineText(el('p'),line));
+  }
+  return body;
+}
+
+function reader(message, detail = false) {
+  const text = message.body ?? '';
+  const box = el('div','reader');
+  const long = !detail && (text.length > 360 || text.split('\n',8).length >= 8);
+  const key = (detail ? 'detail:' : 'thread:') + message.id;
+  const expandedKey = 'full:' + key;
+  const rawKey = 'raw:' + key;
+  const tools = el('div','reading-tools');
+  const content = el('div','reading-content');
+  const button = (name,flag) => action(name,null,()=>{
+    if (state.expanded.has(flag)) state.expanded.delete(flag);
+    else state.expanded.add(flag);
+    if (flag === rawKey && state.expanded.has(rawKey)) state.expanded.add(expandedKey);
+    if (flag === expandedKey && !state.expanded.has(expandedKey)) state.expanded.delete(rawKey);
+    draw();
+    if (long && state.expanded.has(expandedKey))
+      box.closest('.message-row').scrollIntoView({block:'start'});
   });
-  const bubble = el('div', 'message-bubble');
-  const top = el('div', 'message-topline');
-  const route = el('div', 'message-route');
-  route.append(el('strong', '', senderName), el('span', 'arrow', '→'), el('span', '', recipientName),
-    el('span', '', `· ${kindNames[message.kind] ?? message.kind}`));
-  const time = el('time', '', fmtTime(message.createdAt, true));
+  const expand = button('expand-message',expandedKey);
+  const raw = button('toggle-raw',rawKey);
+  const copy = action('copy-message','复制原文',async()=>{
+    try {
+      await navigator.clipboard.writeText(text);
+      copy.textContent = '已复制';
+    } catch { copy.textContent = '复制失败'; }
+    setTimeout(()=>{copy.textContent='复制原文';},2000);
+  });
+  function draw() {
+    const collapsed = long && !state.expanded.has(expandedKey);
+    const plain = state.expanded.has(rawKey);
+    expand.textContent = collapsed ? '展开全文' : '收起全文';
+    expand.setAttribute('aria-expanded',String(!collapsed));
+    raw.textContent = plain ? '返回排版' : '原文';
+    raw.setAttribute('aria-pressed',String(plain));
+    box.classList.toggle('collapsed',collapsed);
+    if (collapsed) {
+      const opening = text.trim().split(/\n\s*\n|\n(?=#+\s)/,1)[0].slice(0,240);
+      content.replaceChildren(inlineText(el('p','preview'),opening.replace(/^#+\s+/,'')+'…'));
+    } else content.replaceChildren(plain ? el('pre','raw-message',text) : formatReport(text));
+  }
+  if (long) tools.append(expand,el('span','length',text.length.toLocaleString('zh-CN')+' 字符'));
+  if (long || detail) tools.append(raw,copy);
+  draw();
+  box.append(content);
+  if (tools.childElementCount) box.prepend(tools);
+  return box;
+}
+
+function messageCard(message, announcement = false) {
+  const sender = memberLabel(message.senderMemberId,message.sender);
+  const recipient = memberLabel(message.recipientMemberId,message.recipient);
+  const card = el('article','message-row');
+  if (announcement) card.classList.add('broadcast-row');
+  else if (message.senderMemberId === state.agent && state.mode === 'agent') card.classList.add('outgoing');
+  card.dataset.message = message.id;
+  card.setAttribute('aria-label',sender+' · '+message.subject);
+  card.addEventListener('click',event=>{
+    if (event.target.closest('button,.reader') || !window.getSelection().isCollapsed) return;
+    chooseMessage(message.id);
+  });
+  const bubble = el('div','message-bubble');
+  const top = el('div','message-topline');
+  const route = el('div','message-route');
+  route.append(el('strong','',sender));
+  if (!announcement) route.append(el('span','arrow','→'),el('span','',recipient));
+  route.append(el('span','message-kind',announcement ? '项目公告' : kindNames[message.kind] ?? message.kind));
+  const time = el('time','',fmtTime(message.createdAt,true));
   time.dateTime = new Date(Number(message.createdAt)).toISOString();
-  top.append(route, time);
-  bubble.append(top, el('div', 'message-subject', message.subject), el('p', 'message-body', message.body));
-  const bottom = el('div', 'message-bottomline');
-  const status = el('span', `status-label ${statusClass(message.status)}`, statusNames[message.status] ?? message.status);
-  bottom.append(status);
-  if (message.outcome) bottom.append(el('span', 'message-outcome', `${outcomeNames[message.outcome] ?? message.outcome}`));
+  top.append(route,time);
+  bubble.append(top,inlineText(el('h2','message-subject'),message.subject),reader(message));
+  const bottom = el('div','message-bottomline');
+  if (announcement) {
+    const deliveries = message.deliveries;
+    const read = deliveries.filter(item=>item.readAt).length;
+    const acked = deliveries.filter(item=>item.status === 'acked').length;
+    bottom.append(el('strong','',read+'/'+deliveries.length+' 已读'),el('span','',acked+'/'+deliveries.length+' 已确认'));
+  } else {
+    bottom.append(el('span','status-label '+statusClass(message.status),statusNames[message.status] ?? message.status));
+    if (message.outcome) bottom.append(el('span','message-outcome',outcomeNames[message.outcome] ?? message.outcome));
+  }
+  const more = action('receipt-button',announcement ? '逐人回执' : '投递详情',()=>chooseMessage(message.id));
+  more.append(icon('next'));
+  bottom.append(more);
   bubble.append(bottom);
   card.append(bubble);
   return card;
@@ -251,49 +391,69 @@ function receiptLabel(delivery) {
   return { label, state: delivery.status, text };
 }
 
-function createBroadcastCard(post) {
-  const card = el('article', 'message-row broadcast-row');
-  card.tabIndex = 0;
-  card.setAttribute('role', 'button');
-  card.setAttribute('aria-pressed', state.selectedId === post.id ? 'true' : 'false');
-  const senderName = memberLabel(post.senderMemberId, post.sender);
-  card.setAttribute('aria-label', `项目公告，${senderName} 发布：${post.subject}`);
-  card.addEventListener('click', () => chooseMessage(post.id));
-  card.addEventListener('keydown', event => {
-    if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); chooseMessage(post.id); }
-  });
-  const bubble = el('div', 'message-bubble');
-  const top = el('div', 'message-topline');
-  const route = el('div', 'message-route');
-  route.append(el('strong', '', senderName), el('span', '', '· 项目公告'));
-  const time = el('time', '', fmtTime(post.createdAt, true));
-  time.dateTime = new Date(Number(post.createdAt)).toISOString();
-  top.append(route, time);
-  bubble.append(top, el('div', 'message-subject', post.subject), el('p', 'message-body', post.body));
-  const bottom = el('div', 'message-bottomline');
-  const read = post.deliveries.filter(item => item.readAt).length;
-  const acked = post.deliveries.filter(item => item.status === 'acked').length;
-  bottom.append(el('strong', '', `${read}/${post.deliveries.length} 已读`),
-    el('span', '', `${acked}/${post.deliveries.length} 已确认`));
-  bubble.append(bottom);
-  card.append(bubble);
-  return card;
-}
-
 function presenceLabel(item) {
   if (item.archivedAt != null) return '已归档';
   if (item.hostError) return '托管异常';
+  if (item.piBusy!=null) return item.piBusy?'执行中':'空闲';
   if (item.managed) {
     if (!state.snapshot.controllerOnline) return '托管服务未运行';
     if (item.run) return item.run.turnId ? '执行中' : '正在确认启动';
     return '可自动领取';
   }
-  return item.online ? '已连接' : item.provider === 'codex' ? '手动领取' : '未连接';
+  if (item.desktop) {
+    if (!item.desktop.active) return '已绑定 · 自动投递已暂停';
+    if (item.desktop.review) return '唤醒待核实';
+    if (item.desktop.execution?.phase === 'missing') return '等待补交回执';
+    if (item.desktop.activity?.status === 'busy') return item.desktop.message ? '执行中 · 有排队消息' : '执行中';
+    if (item.desktop.message) return wakeLabel(item.desktop);
+    const observed = {idle:'空闲',interrupted:'已中断',loaded:'会话已加载',ended:'会话已退出'}[item.desktop.activity?.status];
+    if (observed) return observed;
+    return item.online ? '已绑定 · 近期有活动' : '已绑定 · 宿主状态未知';
+  }
+  return item.online ? '已连接' : item.provider === 'codex' ? '未确认自动投递' : '未连接';
+}
+
+function wakeLabel(wake) {
+  if (wake.unknown) return '宿主状态未知 · 等待重新检测';
+  if (wake.opened === 'uncertain') return '打开会话结果不明';
+  if (wake.opened === 'dispatched') return '已请求打开 · 待领取';
+  return ({ uncertain: '通知提交结果不明', accepted: '通知已入队 · 待领取',
+    initiated: '正在核实投递', retry_requested: '等待重新通知',
+    not_started: wake.review ? '启动失败 · 重试已达上限' : '启动失败 · 等待重试' })[wake.queued] ?? '等待自动投递';
+}
+
+function wakeReview(item, projectId) {
+  const wake = item.desktop;
+  const row = el('div', 'wake-review');
+  const note = el('p', '', `${item.sessionName} · ${wake.message.slice(0,8)} · ${wakeLabel(wake)}`);
+  if (wake.unknown) {
+    row.append(note);
+    return row;
+  }
+  const retry = el('button', 'refresh-button', '重新通知');
+  retry.type = 'button';
+  retry.addEventListener('click', async () => {
+    if (projectId !== state.projectId || !window.confirm(
+      `请先核实 ${item.sessionName} 尚未处理消息 ${wake.message}。重新通知可能在 Codex 中重复显示提醒，是否继续？`)) return;
+    retry.disabled = true;
+    try {
+      await jsonRequest(`/api/projects/${projectId}/desktop/retry/${wake.message}?attempt=${wake.attempt}&updated=${wake.updated}`,
+        { method: 'POST' });
+      await refresh({ quiet:true });
+    } catch (error) {
+      note.textContent = error.message;
+      retry.disabled = false;
+    }
+  });
+  row.append(note,retry);
+  return row;
 }
 
 function openTask(taskId) {
   state.mode = 'tasks';
   state.taskId = taskId;
+  state.historyOpen=false;
+  void refresh({quiet:true});
   state.filter = 'all';
   state.query = '';
   state.selectedId = null;
@@ -318,80 +478,391 @@ function taskRow(message, detail) {
   return row;
 }
 
-function allTasksButton(count) {
-  const button = el('button', 'all-tasks-button', `查看全部任务${count ? ` · 另有 ${count} 条` : ''}`);
-  button.type = 'button';
-  button.addEventListener('click', () => openTask(null));
-  return button;
+const stageNames = {
+  waiting:'等待依赖', queued:'排队中', running:'执行中', stopping:'等待停止', uncertain:'待核实',
+  paused:'已暂停', blocked:'有阻塞', failed:'失败', review:'待验收', accepted:'已验收', cancelled:'已取消',
+};
+const needsReview = task => !finished(task) && (task.overdue || task.blocker || ['uncertain','review','failed','blocked','stopping'].includes(task.state));
+const finished = task => ['accepted','cancelled'].includes(task.state);
+
+function taskLabel(task) {
+  const stage=stageNames[task.state] ?? task.state;
+  if (task.overdue) return stage+' · 逾期';
+  if (task.state==='running') return task.blocker ? '有阻塞' : stage+' '+task.progress+'%';
+  return stage;
+}
+
+function workRow(task) {
+  const row=taskRow({taskId:task.id,subject:task.title,senderMemberId:task.leader,
+    recipientMemberId:task.worker,createdAt:task.updated},taskLabel(task));
+  row.dataset.state=needsReview(task)?'attention':task.state;
+  const copy=row.querySelector('.task-copy');
+  const subtitle=[memberLabel(task.worker),task.priority===2?'纠偏':task.priority?'优先':null,
+    task.control?.reason ?? task.blocker ?? task.direction ?? (task.state==='waiting'?'等待前置任务验收':fmtTime(task.updated,true))];
+  copy.querySelector('small').textContent=subtitle.filter(Boolean).join(' · ');
+  if (task.state==='running') {
+    const meter=el('progress');
+    meter.max=100;
+    meter.value=task.progress;
+    meter.setAttribute('aria-label','完成进度');
+    copy.append(meter);
+  }
+  return row;
+}
+
+function heading(title, meta) {
+  const head = el('div','section-head');
+  head.append(el('h2','',title));
+  if (meta) head.append(el('span','section-meta',meta));
+  return head;
+}
+
+function disclosure(key, summary, content) {
+  const block = el('details','disclosure');
+  block.open = state.expanded.has(key);
+  const label = el('summary');
+  label.append(icon('next'),summary);
+  block.append(label,content);
+  block.addEventListener('toggle', () => {
+    if (!block.isConnected) return;
+    if (block.open) state.expanded.add(key);
+    else state.expanded.delete(key);
+  });
+  return block;
+}
+
+function memberWork(person, data, jobs) {
+  const pending = countFor(person.id,'pending');
+  const claimed = countFor(person.id,'inflight');
+  const job = jobs.find(t => t.delivery === 'inflight') ?? jobs.find(t => needsReview(t)) ?? jobs[0];
+  const messages = data.messages.filter(m => !m.broadcastId && m.recipientMemberId === person.id);
+  const current = messages.find(m => m.status === 'inflight') ?? messages.find(m => m.status === 'pending');
+  const latest = data.messages.find(m => !m.broadcastId && m.kind === 'reply' && m.senderMemberId === person.id);
+  const busy = Boolean(person.piBusy || person.desktop?.activity?.status === 'busy' || person.run?.turnId);
+  const status = presenceLabel(person);
+  const warning = person.hostError || person.desktop?.review || person.desktop?.unknown ||
+    ['missing','interrupted','detached','unknown','expired'].includes(person.desktop?.execution?.phase);
+  const dormant = !person.online && !busy && !person.managed && !person.desktop && !pending && !claimed && !job && !warning;
+  const row = el('div','person-line');
+  const identity = action('person-name',null,()=>navigate('agent',person.id));
+  const avatar = el('span','avatar ' + person.provider);
+  if (person.role === 'leader') avatar.append(icon('leader'));
+  else avatar.textContent = [...person.sessionName.trim()][0]?.toUpperCase() ?? '·';
+  const who = el('span','task-copy');
+  const model = [person.role === 'leader' ? 'Leader' : null, providerNames[person.provider] ?? person.provider,person.model].filter(Boolean).join(' · ');
+  who.append(el('strong','',person.sessionName), el('small','',model));
+  identity.title = person.sessionName + ' · ' + model;
+  identity.append(avatar,who);
+  const presence = el('span','person-status',status);
+  presence.title = status;
+  presence.dataset.tone = warning ? 'risk' : busy ? 'working' : person.online || status === '空闲' ? 'good' : 'quiet';
+  const subject = job?.title ?? current?.subject ?? latest?.subject;
+  const note = job ? [taskLabel(job),job.blocker || job.direction].filter(Boolean).join(' · ')
+    : current ? statusNames[current.status] : latest ? '上次回复 · ' + (outcomeNames[latest.outcome] ?? '未标注结果') + ' · ' + fmtTime(latest.createdAt,true) : '';
+  const taskId = job?.id ?? current?.taskId ?? (!current && latest?.taskId);
+  const work = action('person-work task-copy',null,()=>taskId ? openTask(taskId) : navigate('agent',person.id));
+  work.append(el('span','',subject ?? '暂无任务记录'));
+  if (note) work.append(el('small','',note));
+  work.title = [subject,note].filter(Boolean).join(' · ');
+  const queue = action('person-queue',pending || '—',()=>navigate('agent',person.id));
+  queue.setAttribute('aria-label',person.sessionName + ' 待领取 ' + pending + ' 条，查看会话');
+  if (pending) queue.classList.add('pending');
+  row.append(identity,presence,work,queue);
+  return {row,dormant,busy,active:Boolean(job || current)};
+}
+
+function teamView(data,members) {
+  const team = el('section','team panel');
+  const jobs = Map.groupBy(data.tasks.filter(t=>!finished(t)), t=>t.worker);
+  const people = members.map(person=>({
+    ...memberWork(person,data,jobs.get(person.id) ?? []), leader:person.role === 'leader',
+  })).sort((a,b)=> b.leader-a.leader || Number(b.busy)-Number(a.busy) || b.active-a.active);
+  const head = heading('团队状态',members.length + ' 名成员');
+  const columns = el('div','team-columns');
+  for (const name of ['成员 / 模型','会话状态','当前任务 / 最近回复','待领取']) columns.append(el('span','',name));
+  team.append(head,columns);
+  const offline = el('div');
+  for (const person of people) (person.dormant && !person.leader ? offline : team).append(person.row);
+  if (offline.childElementCount) {
+    team.append(disclosure('offline','离线且无待办的成员 · ' + offline.childElementCount,offline));
+  }
+  return team;
+}
+
+function renderBoard(data) {
+  const tools=el('div','board-tools');
+  const switcher=el('div','segmented-control');
+  for (const [view,label] of [['board','看板'],['tree','任务树']]) {
+    const button=el('button','',label);
+    button.setAttribute('aria-pressed',String(state.layout===view));
+    button.addEventListener('click',()=>{state.layout=view;renderTimeline();});
+    switcher.append(button);
+  }
+  const query=state.query.trim().toLocaleLowerCase();
+  const tasks=data.tasks.filter(task=>(state.filter==='all'||needsReview(task)) &&
+    [task.title,task.id,memberLabel(task.worker),task.direction,task.blocker,task.control?.reason]
+      .join(' ').toLocaleLowerCase().includes(query));
+  tools.append(switcher,el('span','',tasks.length+' 项任务'));
+  nodes.timeline.append(tools);
+  if (!tasks.length) {
+    nodes.timeline.append(emptyState('没有匹配的任务','请调整关键词或筛选条件。'));
+    return;
+  }
+  if (state.layout==='tree') {
+    const included=new Set(tasks.map(t=>t.id));
+    const groups=Map.groupBy(tasks,t=>included.has(t.parent)?t.parent:null);
+    const branch=parent=>{
+      const list=el('ul','task-tree');
+      for (const task of groups.get(parent) ?? []) {
+        const item=el('li');
+        item.append(workRow(task));
+        if (groups.has(task.id)) item.append(branch(task.id));
+        list.append(item);
+      }
+      return list;
+    };
+    nodes.timeline.append(branch(null));
+    return;
+  }
+  const board=el('div','work-board');
+  const lanes=[['待处理',['queued','waiting','paused']],['进行中',['running','stopping']],
+    ['待决策',['review','blocked','failed','uncertain']],['已结束',['accepted','cancelled']]];
+  for (const [label,states] of lanes) {
+    const group=tasks.filter(t=>states.includes(t.state));
+    const lane=el('section','overview-section lane');
+    lane.append(el('h2','',label),el('span','section-count',group.length));
+    for (const task of group) lane.append(workRow(task));
+    if (!group.length) lane.append(el('p','quiet-state','暂无任务'));
+    board.append(lane);
+  }
+  nodes.timeline.append(board);
+}
+
+function taskDetails(data,task) {
+  const box=el('section','task-info');
+  box.append(el('strong','',taskLabel(task)+' · '+memberLabel(task.worker)));
+  if (task.deadline) box.append(el('span','','截止 '+fmtTime(task.deadline,true)));
+  for (const [title,text] of [['方向',task.direction],['阻塞',task.blocker],['控制请求',task.control?.reason]]) {
+    if (text) box.append(el('p','',title+' · '+text));
+  }
+  for (const other of data.tasks) {
+    const relation=task.parent===other.id?'父任务':other.parent===task.id?'子任务':task.dependencies.includes(other.id)?'依赖':null;
+    if (!relation) continue;
+    const button=el('button','relation',relation+' · '+other.title+' · '+taskLabel(other));
+    button.addEventListener('click',()=>openTask(other.id));
+    box.append(button);
+  }
+  if (data.task?.id===task.id) {
+    const log=el('details');
+    log.open=state.historyOpen;
+    log.addEventListener('toggle',()=>{if(log.isConnected)state.historyOpen=log.open;});
+    log.append(el('summary','','变更记录 · '+data.task.history.length));
+    const verbs={created:'创建',claimed:'领取',control_requested:'请求停止',unconfirmed:'停止未确认',progress:'进度',
+      accept:'验收',reject:'驳回',reply:'回复',correct:'纠偏',pause:'暂停',cancel:'取消',retry:'重试',
+      resume:'恢复',reassign:'改派',ready:'依赖就绪',timeout:'超时',dead:'投递失败'};
+    for (const change of data.task.history) {
+      const info=change.detail;
+      log.append(el('p','',[fmtTime(change.at,true),change.actor?memberLabel(change.actor):'通道',
+        verbs[change.action]??change.action,info.reason??info.direction??outcomeNames[info.outcome]].filter(Boolean).join(' · ')));
+    }
+    box.append(log);
+  }
+  nodes.timeline.append(box);
+}
+
+function stageGroup(task) {
+  if (task.state === 'accepted') return 'good';
+  if (task.state === 'review') return 'review';
+  if (needsReview(task)) return 'risk';
+  return task.state === 'running' ? 'working' : 'quiet';
+}
+
+function ring(groups, total, value, caption) {
+  const plot = el('div','ring');
+  const svg = svgElement('svg', { viewBox:'0 0 120 120','aria-hidden':true });
+  const arcs = groups.filter(group => group.items.length);
+  let offset = 0;
+  const point = angle => [60 + 52*Math.cos(angle),60 + 52*Math.sin(angle)].join(' ');
+  for (const group of arcs) {
+    if (arcs.length === 1) {
+      svg.append(svgElement('circle',{cx:60,cy:60,r:52,class:group.tone}));
+      break;
+    }
+    const span = 2*Math.PI*group.items.length/total;
+    const end = offset + span - Math.min(0.05,span/4);
+    const d = 'M' + point(offset) + ' A52 52 0 ' + Number(end-offset>Math.PI) + ' 1 ' + point(end);
+    svg.append(svgElement('path',{d,class:group.tone}));
+    offset += span;
+  }
+  const label = el('div');
+  label.append(el('strong','',value),el('span','',caption));
+  plot.append(svg,label);
+  return plot;
+}
+
+function recentReplies(data) {
+  return data.messages.filter(m=>m.kind === 'reply' && m.outcome).slice(0,30);
+}
+
+function progressView(data) {
+  const box = el('section','progress-panel panel');
+  const tracked = data.tasks.length > 0;
+  const items = tracked ? data.tasks.filter(t=>t.state !== 'cancelled')
+    : recentReplies(data);
+  const head = heading(tracked ? '项目进度' : '近期协作');
+  const link = action('text-link',tracked ? '任务看板' : '查看记录',()=>openTask(null));
+  link.append(icon('next'));
+  head.append(link);
+  box.append(head);
+  if (!items.length) {
+    box.append(el('p','empty-summary',tracked ? '所有任务均已取消' : '暂无任务或工作回复'));
+    return box;
+  }
+  const groups = tracked
+    ? [['good','已验收'],['working','进行中'],['review','待验收'],['risk','需处理'],['quiet','待启动 / 暂停']]
+    : [['good','已完成'],['review','有阻塞'],['risk','失败']];
+  const classify = tracked ? stageGroup : m=>({completed:'good',blocked:'review',failed:'risk'})[m.outcome];
+  const series = groups.map(([tone,label])=>({tone,label,items:items.filter(item=>classify(item) === tone)}));
+  const accepted = series[0].items.length;
+  const chart = el('div','chart');
+  const legend = el('div','legend');
+  for (const group of series) {
+    const selected = state.breakdown === group.tone;
+    const button = action('legend-row',null,()=>{
+      state.breakdown = selected ? null : group.tone;
+      renderTimeline();
+      nodes.timeline.querySelector('.legend-row[data-tone="'+group.tone+'"]').focus({preventScroll:true});
+    });
+    button.dataset.tone = group.tone;
+    button.setAttribute('aria-expanded',String(selected));
+    button.disabled = !group.items.length;
+    button.append(el('span','swatch '+group.tone),el('span','',group.label),el('strong','',group.items.length),icon('next'));
+    legend.append(button);
+  }
+  chart.append(ring(series,items.length,tracked ? Math.floor(100*accepted/items.length)+'%' : accepted,
+    tracked ? '验收率' : '已完成回复'),legend);
+  box.append(chart,el('p','chart-note',tracked
+    ? '已验收 ' + accepted + ' / ' + items.length + ' 项任务，含子任务，不含已取消'
+    : '尚无任务记录，仅显示最近 ' + items.length + ' 条回复的结果'));
+  const selected = series.find(group=>group.tone === state.breakdown);
+  if (selected?.items.length) {
+    const detail = el('div','breakdown');
+    for (const item of selected.items) detail.append(tracked ? workRow(item)
+      : issue(item.subject,memberLabel(item.senderMemberId)+' · '+fmtTime(item.createdAt,true),()=>chooseMessage(item.id),'room'));
+    box.append(detail);
+  }
+  return box;
+}
+
+function issue(title, detail, click, type = 'alert') {
+  const row = action('issue '+type,null,click);
+  const copy = el('span','task-copy');
+  copy.append(el('strong','',title),el('small','',detail));
+  row.title = title + ' · ' + detail;
+  row.append(icon(type),copy,icon('next'));
+  return row;
+}
+
+function attentionView(data, members) {
+  const box = el('section','focus-panel panel');
+  const issues = [];
+  const tracked = new Set(data.tasks.map(t=>t.id));
+  const tasks = data.tasks.filter(needsReview).sort((a,b)=>Number(b.overdue)-Number(a.overdue)
+    || (a.state === 'review')-(b.state === 'review') || b.updated-a.updated);
+  for (const task of tasks) {
+    const label = [taskLabel(task),memberLabel(task.worker),task.blocker || task.control?.reason].filter(Boolean).join(' · ');
+    issues.push(issue(task.title,label,()=>openTask(task.id),task.state === 'review' && !task.overdue ? 'review' : 'alert'));
+  }
+  if (!members.some(m=>m.role === 'leader')) issues.push(el('p','warning','项目尚未接入 Leader'));
+  for (const person of members) {
+    const wake = person.desktop;
+    if ((wake?.review || wake?.unknown) && wake.message) {
+      issues.push(wakeReview(person,data.project.id));
+      continue;
+    }
+    const pending = countFor(person.id,'pending');
+    const claimed = countFor(person.id,'inflight');
+    const offline = !person.online && !person.managed && !wake;
+    const phase = wake?.execution?.phase;
+    let reason = {missing:'等待补交回执',interrupted:'执行已中断',detached:'轮次已变化',unknown:'活动需核实',expired:'租约已过期'}[phase];
+    if (person.hostError || (person.managed && !data.controllerOnline && (pending || claimed))) reason = presenceLabel(person);
+    else if (pending && (offline || wake?.active === false)) reason = (offline ? '会话离线' : '自动投递已暂停') + ' · ' + pending + ' 条待领取';
+    else if (claimed && offline) reason = '会话离线 · ' + claimed + ' 条未确认';
+    if (reason) issues.push(issue(person.sessionName,reason,()=>navigate('agent',person.id)));
+  }
+  for (const correction of data.interrupts ?? []) {
+    if (correction.lastError && !correction.stoppedAt) {
+      const request = data.messages.find(m=>m.id === correction.correctionId);
+      if (request && !tracked.has(request.taskId))
+        issues.push(issue(request.subject,'中断待确认',()=>openTask(request.taskId)));
+    }
+  }
+  const head = heading('需要关注');
+  if (issues.length) head.append(el('span','issue-count',issues.length));
+  box.append(head,...issues.slice(0,3));
+  if (issues.length > 3) {
+    const rest = el('div');
+    rest.append(...issues.slice(3));
+    box.append(disclosure('issues','其余 ' + (issues.length-3) + ' 项',rest));
+  }
+  // Older requests have no accepted/closed state. Keep reports separate from live incidents.
+  const superseded = new Set((data.interrupts ?? []).map(entry=>entry.targetId));
+  const reports = recentReplies(data).filter(m=>!tracked.has(m.taskId) && !superseded.has(m.replyTo)
+    && ['blocked','failed'].includes(m.outcome));
+  if (reports.length) {
+    const senders = Map.groupBy(reports,m=>m.senderMemberId);
+    const list = el('div','report-list');
+    for (const [id, replies] of senders) {
+      list.append(el('h3','',memberLabel(id) + ' · ' + replies.length));
+      for (const reply of replies) {
+        list.append(issue(reply.subject,outcomeNames[reply.outcome] + ' · ' + fmtTime(reply.createdAt,true),
+          ()=>chooseMessage(reply.id),'room'));
+      }
+    }
+    const label = el('span','task-copy');
+    label.append(el('strong','','近期阻塞或失败 · ' + reports.length + ' 条回复'),
+      el('small','',senders.size + ' 名成员 · 处理结果待核实'));
+    const group = disclosure('reports',label,list);
+    box.append(group);
+    if (issues.length === 0) {
+      const latest = reports[0];
+      const preview = issue(latest.subject,'最近一条 · ' + memberLabel(latest.senderMemberId) + ' · ' +
+        fmtTime(latest.createdAt,true),()=>chooseMessage(latest.id),'room');
+      preview.classList.add('report-preview');
+      box.append(preview);
+    }
+  }
+  if (!issues.length && !reports.length) {
+    const clear = el('div','clear');
+    clear.append(icon('check'),el('strong','','暂无待处理事项'));
+    box.append(clear);
+  }
+  const failures = data.queue.filter(q=>q.status === 'dead' && q.count);
+  if (failures.length) {
+    const list = el('div');
+    for (const record of failures) {
+      const id = record.recipient_member_id;
+      const messages = data.messages.filter(m=>m.recipientMemberId === id && m.status === 'dead');
+      list.append(issue(memberLabel(id),record.count + ' 条投递失败 · 查看会话',()=>navigate('agent',id),'history'));
+      for (const msg of messages)
+        list.append(issue(msg.subject,fmtTime(msg.createdAt,true),()=>chooseMessage(msg.id),'room'));
+    }
+    const count = failures.reduce((sum,q)=>sum+q.count,0);
+    box.append(disclosure('failures','历史投递失败 · ' + count + ' 条',list));
+  }
+  return box;
 }
 
 function renderOverview(data) {
-  const requests = data.messages.filter(message => message.kind === 'request' && message.taskId);
-  const replies = new Map(data.messages.filter(message => message.kind === 'reply').map(message => [message.replyTo, message]));
-  const corrections = new Map((data.interrupts ?? []).map(entry => [entry.correctionId, entry]));
-  const replaced = new Set((data.interrupts ?? []).map(entry => entry.targetId));
-  const attention = [];
-  const recent = [];
-  for (const request of requests) {
-    const worker = member(request.recipientMemberId);
-    const correction = corrections.get(request.id);
-    const reply = replies.get(request.id);
-    const waitingForHost = request.status === 'pending' && worker?.managed && !data.controllerOnline;
-    let label;
-    let needsAttention = false;
-    if (request.status === 'dead') { label = '投递失败'; needsAttention = true; }
-    else if (correction?.lastError && !correction.stoppedAt) { label = '中断待确认'; needsAttention = true; }
-    else if (request.status === 'inflight') {
-      needsAttention = Boolean(worker?.hostError || (worker?.managed && !data.controllerOnline));
-      label = needsAttention ? '宿主需核实' : worker?.run?.turnId ? '执行中' : '已领取';
-    } else if (waitingForHost || (request.status === 'pending' && worker?.hostError)) {
-      label = presenceLabel(worker);
-      needsAttention = true;
-    } else if (request.status === 'pending') {
-      const receiverOffline = worker && !worker.online && !worker.managed;
-      label = correction ? correction.stoppedAt ? '纠偏优先' : '等待原任务停止'
-        : receiverOffline ? '收件 Session 离线' : '待领取';
-      needsAttention = Boolean(receiverOffline);
-    } else if (reply && reply.outcome !== 'completed' && !replaced.has(request.id)) {
-      label = outcomeNames[reply.outcome] ?? reply.outcome;
-      needsAttention = true;
-    } else label = reply?.outcome ? outcomeNames[reply.outcome] ?? reply.outcome : statusNames[request.status] ?? request.status;
-    const entry = { request, label, needsAttention };
-    recent.push(entry);
-    if (needsAttention) attention.push(entry);
+  const members = data.members.filter(item=>item.archivedAt == null);
+  if (!members.length && !data.messages.length && !data.tasks.length) {
+    nodes.timeline.append(emptyState('等待成员接入','在目标会话中选择本项目的通信目录，先接入一名 Leader，再接入 Worker。'));
+    return;
   }
-  recent.sort((a, b) => Number(b.request.createdAt) - Number(a.request.createdAt));
-  const running = recent.filter(item => item.request.status === 'inflight').length;
-  const members = data.members.filter(item => item.archivedAt == null);
-  const online = members.filter(item => item.online || (item.managed && data.controllerOnline && !item.hostError)).length;
-  const summary = el('dl', 'overview-summary');
-  for (const [value, label, tone] of [
-    [`${online}/${members.length}`, '成员在线', 'online'],
-    [running, '任务运行中', 'running'],
-    [attention.length, '需要关注', attention.length ? 'attention' : 'clear'],
-  ]) {
-    const metric = el('div', `overview-metric ${tone}`);
-    metric.append(el('dt', '', label), el('dd', '', value));
-    summary.append(metric);
-  }
-  summary.setAttribute('aria-label', '项目状态摘要');
+  const summary = el('div','summary');
+  summary.append(progressView(data),attentionView(data,members));
   nodes.timeline.append(summary);
-  const focus = el('section', 'overview-section');
-  focus.append(el('h2', '', '需要关注'), el('span', 'section-count', attention.length));
-  if (attention.length) for (const item of attention.slice(0, 6)) focus.append(taskRow(item.request, item.label));
-  else focus.append(el('p', 'quiet-state', '目前没有需要关注的任务。'));
-  if (attention.length > 6) focus.append(allTasksButton(attention.length - 6));
-  nodes.timeline.append(focus);
-
-  const recentSection = el('section', 'overview-section');
-  recentSection.append(el('h2', '', '近期任务'), el('span', 'section-count', recent.length));
-  const attentionIds = new Set(attention.map(item => item.request.id));
-  const recentItems = recent.filter(item => !attentionIds.has(item.request.id)).slice(0, 7);
-  if (recentItems.length) for (const item of recentItems) recentSection.append(taskRow(item.request, item.label));
-  else if (!recent.length) recentSection.append(el('p', 'quiet-state', '暂无任务记录。'));
-  else recentSection.append(el('p', 'quiet-state', '其他任务均已显示在上方。'));
-  if (recent.length > attention.length + 7) recentSection.append(allTasksButton(recent.length - attention.length - 7));
-  nodes.timeline.append(recentSection);
+  if (members.length) nodes.timeline.append(teamView(data,members));
 }
 
 function renderInterruption(entry) {
@@ -419,6 +890,10 @@ function renderTimeline({ toEnd = false } = {}) {
   const isChat = state.mode === 'agent' || state.mode === 'room';
   const keepAtEnd = isChat && (toEnd || nodes.timelineWrap.scrollHeight - nodes.timelineWrap.scrollTop - nodes.timelineWrap.clientHeight < 80);
   const priorTop = nodes.timelineWrap.scrollTop;
+  const viewport = nodes.timelineWrap.getBoundingClientRect();
+  const anchor = isChat && !keepAtEnd && [...nodes.timeline.querySelectorAll('[data-message]')]
+    .find(row=>row.getBoundingClientRect().bottom > viewport.top);
+  const offset = anchor ? anchor.getBoundingClientRect().top - viewport.top : 0;
   nodes.timeline.replaceChildren();
   const data = state.snapshot;
   if (!data) {
@@ -446,12 +921,16 @@ function renderTimeline({ toEnd = false } = {}) {
     let day = null;
     for (const post of posts) {
       day = addDayMarker(nodes.timeline, post.createdAt, day);
-      nodes.timeline.append(createBroadcastCard(post));
+      nodes.timeline.append(messageCard(post,true));
     }
   } else if (state.mode === 'tasks') {
+    const current=data.tasks.find(t=>t.id===state.taskId);
+    if (current) taskDetails(data,current);
+    else if (!state.taskId && data.tasks.length) renderBoard(data);
+    const tracked=new Set(data.tasks.map(t=>t.id));
     const grouped = new Map();
     for (const message of data.messages) {
-      if (!message.taskId || message.broadcastId) continue;
+      if (!message.taskId || message.broadcastId || (!state.taskId && tracked.has(message.taskId))) continue;
       const group = grouped.get(message.taskId) ?? [];
       group.push(message);
       grouped.set(message.taskId, group);
@@ -462,7 +941,7 @@ function renderTimeline({ toEnd = false } = {}) {
         if (!matchesFilter(message)) continue;
         const interruption = data.interrupts?.find(entry => entry.correctionId === message.id);
         if (interruption) nodes.timeline.append(renderInterruption(interruption));
-        nodes.timeline.append(createMessageCard(message));
+        nodes.timeline.append(messageCard(message));
       }
     } else for (const messages of grouped.values()) {
       if (!messages.some(message => matchesFilter(message))) continue;
@@ -481,12 +960,13 @@ function renderTimeline({ toEnd = false } = {}) {
     let day = null;
     for (const message of messages) {
       day = addDayMarker(nodes.timeline, message.createdAt, day);
-      nodes.timeline.append(createMessageCard(message));
+      nodes.timeline.append(messageCard(message));
     }
   }
-  requestAnimationFrame(() => {
-    nodes.timelineWrap.scrollTop = keepAtEnd ? nodes.timelineWrap.scrollHeight : priorTop;
-  });
+  const same = anchor && [...nodes.timeline.querySelectorAll('[data-message]')]
+    .find(row=>row.dataset.message === anchor.dataset.message);
+  if (same) nodes.timelineWrap.scrollTop += same.getBoundingClientRect().top - viewport.top - offset;
+  else nodes.timelineWrap.scrollTop = keepAtEnd ? nodes.timelineWrap.scrollHeight : priorTop;
 }
 
 function section(title) {
@@ -563,12 +1043,13 @@ function renderInspector() {
     if (nodes.panel.open) nodes.panel.close();
     return;
   }
+  nodes.panel.classList.toggle('reading-panel',Boolean(post || selectedMessage));
   const wasExpanded = nodes.inspector.querySelector('details')?.open;
   nodes.inspector.replaceChildren();
   if (post) {
     nodes.inspectorTitle.textContent = '项目公告';
     const content = section('公告内容');
-    content.append(el('h3', 'detail-subject', post.subject), el('p', 'detail-body', post.body));
+    content.append(el('h3', 'detail-subject', post.subject), reader(post,true));
     const read = post.deliveries.filter(entry => entry.readAt).length;
     const acked = post.deliveries.filter(entry => entry.status === 'acked').length;
     content.append(detailGrid([['已读', `${read} / ${post.deliveries.length}`], ['已确认', `${acked} / ${post.deliveries.length}`]]));
@@ -582,7 +1063,7 @@ function renderInspector() {
     const senderName = memberLabel(message.senderMemberId, message.sender);
     const recipientName = memberLabel(message.recipientMemberId, message.recipient);
     const route = el('p', 'detail-route', `${senderName} → ${recipientName} · ${fmtTime(message.createdAt, true)}`);
-    intro.append(el('h3', 'detail-subject', message.subject), route, el('p', 'detail-body', message.body));
+    intro.append(el('h3', 'detail-subject', message.subject), route, reader(message,true));
     const delivery = section('投递状态');
     delivery.append(detailGrid([
       ['状态', statusNames[message.status] ?? message.status],
@@ -611,7 +1092,10 @@ function renderInspector() {
     const info = section('会话资料');
     info.append(detailGrid([
       ['角色', roleNames[item.role]], ['来源', providerNames[item.provider] ?? item.provider],
-      ['模型', item.model ?? '未上报'], ['状态', presenceLabel(item)],
+      ['模型', item.desktop?.activity?.model ?? item.model ?? '未上报'], ['状态', presenceLabel(item)],
+      ...(item.desktop?.activity ? [['最近宿主事件', `${item.desktop.activity.event} · ${fmtTime(item.desktop.activity.observed,true)}`]] : []),
+      ...(item.desktop?.execution?.renewed ? [['最近自动续租',fmtTime(item.desktop.execution.renewed,true)]] : []),
+      ...(item.desktop?.execution?.reminded ? [['已提醒补交',fmtTime(item.desktop.execution.reminded,true)]] : []),
       ...(item.archivedAt != null ? [['归档时间', fmtTime(item.archivedAt, true)]] : []),
     ]));
     if (item.hostError) info.append(el('p', 'error-copy', item.hostError));
@@ -630,7 +1114,16 @@ function renderInspector() {
   if (!nodes.panel.open) nodes.panel.showModal();
 }
 
-function render() {
+function render({keepThread = false} = {}) {
+  const active = document.activeElement;
+  const scope = active.closest('.timeline, .sidebar');
+  const controls = 'button,summary,[tabindex="0"]';
+  const index = scope ? [...scope.querySelectorAll(controls)].indexOf(active) : -1;
+  const top = nodes.timelineWrap.scrollTop;
+  const scroll = [...nodes.timeline.querySelectorAll('.disclosure > div,.breakdown')].map(node=>node.scrollTop);
+  $('.conversation-panel').dataset.view = state.mode;
+  $('#location-label').textContent = state.mode === 'overview' ? views.overview :
+    (state.projects.find(p=>p.id === state.projectId)?.name ?? '') + ' / ' + (views[state.mode] ?? '成员会话');
   const currentProject = state.projects.find(project => project.id === state.projectId);
   const members = state.snapshot?.members ?? [];
   if (!members.some(item => item.id === state.agent)) state.agent = members.find(item => item.role === 'leader')?.id
@@ -640,26 +1133,38 @@ function render() {
   nodes.context.hidden = !(state.mode === 'tasks' && state.taskId) && !(state.mode === 'agent' && item);
   nodes.context.textContent = state.mode === 'tasks' ? '全部任务' : '会话资料';
   nodes.filters.hidden = state.mode === 'overview';
+  const board=state.mode==='tasks' && !state.taskId;
+  nodes.filters.querySelector('[data-filter=attention]').textContent=board?'需关注':'待确认';
+  nodes.search.placeholder=board?'搜索任务或成员':'搜索消息';
   nodes.search.closest('label').hidden = state.mode === 'overview';
   nodes.search.value = state.query;
   for (const option of nodes.filters.querySelectorAll('button'))
     option.setAttribute('aria-pressed', option.dataset.filter === state.filter ? 'true' : 'false');
   if (state.mode === 'overview') {
     nodes.title.textContent = currentProject?.name ?? '项目概览';
-    nodes.subtitle.textContent = '项目协作状态';
+    nodes.subtitle.textContent = '';
   } else if (state.mode === 'room') {
     nodes.title.textContent = '项目群聊';
     nodes.subtitle.textContent = `${state.snapshot?.broadcasts.length ?? 0} 条公告`;
   } else if (state.mode === 'tasks') {
     const first = state.snapshot?.messages.findLast(message => message.taskId === state.taskId && message.kind === 'request');
-    nodes.title.textContent = first?.subject ?? '任务记录';
-    nodes.subtitle.textContent = state.taskId ? '任务链' : `${new Set((state.snapshot?.messages ?? []).map(message => message.taskId).filter(Boolean)).size} 条近期任务`;
+    const task=state.snapshot?.tasks?.find(t=>t.id===state.taskId);
+    nodes.title.textContent = task?.title ?? first?.subject ?? '任务看板';
+    nodes.subtitle.textContent = state.taskId ? '派发与回执' : '按阶段或父子关系查看';
   } else {
     nodes.title.textContent = item?.sessionName ?? '项目成员';
     nodes.subtitle.textContent = item ? `${roleNames[item.role] ?? item.role} · ${providerNames[item.provider] ?? item.provider} · ${presenceLabel(item)}` : '尚无成员';
   }
-  renderTimeline();
-  renderInspector();
+  if (!keepThread) renderTimeline();
+  if (!keepThread || state.showIdentity) renderInspector();
+  if (state.mode === 'overview') {
+    nodes.timelineWrap.scrollTop = top;
+    nodes.timeline.querySelectorAll('.disclosure > div,.breakdown').forEach((node,i)=>{node.scrollTop = scroll[i] ?? 0;});
+  }
+  if (index >= 0 && !active.isConnected) {
+    const replacement = scope.querySelectorAll(controls)[index];
+    if (replacement?.textContent === active.textContent) replacement.focus({preventScroll:true});
+  }
 }
 
 async function jsonRequest(path, options = {}) {
@@ -732,24 +1237,38 @@ nodes.workerControls.addEventListener('click', async event => {
   }
 });
 
+let changingMode = false;
 const desktopSelect = $('#desktop-mode');
 const desktopControl = $('#desktop-mode-control');
 const desktopResult = $('#desktop-mode-result');
 desktopSelect.addEventListener('change', async () => {
   const id = state.projectId;
+  changingMode = true;
   desktopSelect.disabled = true;
   desktopResult.hidden = false;
   try {
     await jsonRequest(`/api/projects/${id}/desktop?mode=${desktopSelect.value}`, {method:'POST'});
+    if (id !== state.projectId) return;
     desktopResult.textContent = desktopSelect.value === 'active'
       ? '已允许按需打开原对话；可能切换 Codex App 的当前会话。' : '已停止主动唤醒，不会清队列。';
   } catch (error) {
-    desktopResult.textContent = `设置失败：${error.message}`;
+    if (id === state.projectId) desktopResult.textContent = '设置失败：' + error.message;
   } finally {
-    desktopSelect.disabled = false;
+    changingMode = false;
     void refresh({quiet:true});
   }
 });
+
+let changes;
+function subscribe(projectId) {
+  const url=projectId && new URL(`/api/projects/${projectId}/changes`,location.origin).href;
+  if (changes?.url===url || !window.EventSource) return;
+  changes?.close();
+  changes=null;
+  if (!projectId) return;
+  changes=new EventSource(url);
+  changes.onmessage=()=>{ if (state.projectId===projectId) void refresh({quiet:true}); };
+}
 
 async function refresh({ quiet = false, toEnd = false } = {}) {
   if (state.busy) { state.pendingRefresh = true; return; }
@@ -763,6 +1282,7 @@ async function refresh({ quiet = false, toEnd = false } = {}) {
     state.workerManagement = Boolean(directory.desktopControl);
     nodes.readOnly.hidden = state.workerManagement;
     if (setProjects(directory.projects)) render();
+    subscribe(directory.desktopControl && state.projects.find(p=>p.id===state.projectId && p.available)?.id);
     desktopControl.hidden = !directory.desktopControl || !state.projectId;
     if (!state.projectId) {
       state.snapshot = null;
@@ -772,25 +1292,38 @@ async function refresh({ quiet = false, toEnd = false } = {}) {
       return;
     }
     requestedProjectId = state.projectId;
-    const snapshot = await jsonRequest(`/api/projects/${encodeURIComponent(requestedProjectId)}/snapshot`);
+    const query=new URLSearchParams();
+    if (state.mode==='tasks' && state.taskId) query.set('task',state.taskId);
+    if (state.mode==='agent' && state.agent) query.set('member',state.agent);
+    const snapshot = await jsonRequest(`/api/projects/${encodeURIComponent(requestedProjectId)}/snapshot?${query}`);
     if (directory.desktopControl) {
       const control = await jsonRequest(`/api/projects/${requestedProjectId}/desktop`);
-      if (state.projectId === requestedProjectId && !desktopSelect.disabled) desktopSelect.value = control.mode;
+      if (state.projectId === requestedProjectId && !changingMode) {
+        desktopSelect.value = control.mode;
+        desktopSelect.disabled = false;
+      }
     }
     if (state.projectId !== requestedProjectId) return;
-    const changed = JSON.stringify(state.snapshot) !== JSON.stringify(snapshot);
+    const previous = state.snapshot;
+    const changed = JSON.stringify(previous) !== JSON.stringify(snapshot);
+    const thread = state.mode === 'room' ? 'broadcasts' : state.mode === 'agent' ? 'messages' : null;
+    // Heartbeats should not interrupt text selection or reset a report being read.
+    const keepThread = quiet && thread && previous && previous.project.id === snapshot.project.id
+      && previous.project.databaseAvailable === snapshot.project.databaseAvailable
+      && JSON.stringify(previous[thread]) === JSON.stringify(snapshot[thread])
+      && JSON.stringify(previous.members.map(m=>[m.id,m.sessionName])) === JSON.stringify(snapshot.members.map(m=>[m.id,m.sessionName]));
     state.snapshot = snapshot;
     state.updatedAt = Date.now();
     setConnection('connected', '已同步');
-    nodes.lastSync.textContent = `同步 ${fmtTime(state.updatedAt)}`;
-    if (changed || !quiet || state.initial) render();
-    if (toEnd) requestAnimationFrame(() => { nodes.timelineWrap.scrollTop = nodes.timelineWrap.scrollHeight; });
+    nodes.lastSync.textContent = fmtTime(state.updatedAt);
+    if (changed || !quiet || state.initial) render({keepThread});
+    if (toEnd && ['agent','room'].includes(state.mode)) requestAnimationFrame(() => { nodes.timelineWrap.scrollTop = nodes.timelineWrap.scrollHeight; });
     state.initial = false;
   } catch (error) {
     if (requestedProjectId && state.projectId !== requestedProjectId) return;
     setConnection('error', '连接中断');
     nodes.lastSync.textContent = state.updatedAt ? `上次成功同步 ${fmtTime(state.updatedAt, true)}` : '尚无成功同步';
-    if (state.initial || !quiet) {
+    if (state.initial || !quiet || !state.snapshot) {
       nodes.timeline.replaceChildren(emptyState('无法读取本地队列', error.message));
       if (nodes.panel.open) nodes.panel.close();
     }
@@ -803,7 +1336,17 @@ async function refresh({ quiet = false, toEnd = false } = {}) {
   }
 }
 
+function resetOverview() {
+  state.expanded.clear();
+  state.breakdown = null;
+  nodes.timelineWrap.scrollTop = 0;
+  desktopResult.hidden = true;
+  desktopSelect.disabled = true;
+  desktopSelect.selectedIndex = -1;
+}
+
 nodes.projectSelect.addEventListener('change', () => {
+  resetOverview();
   state.projectId = nodes.projectSelect.value;
   state.snapshot = null;
   state.mode = 'overview';
@@ -819,11 +1362,15 @@ nodes.projectSelect.addEventListener('change', () => {
 function selectNavigation(event) {
   const button = event.target.closest('.nav-item');
   if (!button) return;
-  state.mode = button.dataset.mode;
+  navigate(button.dataset.mode,button.dataset.memberId);
+}
+function navigate(mode,person) {
+  state.mode = mode;
   state.taskId = null;
   state.filter = 'all';
   state.query = '';
-  if (button.dataset.memberId) state.agent = button.dataset.memberId;
+  if (person) state.agent = person;
+  void refresh({quiet:true});
   state.showIdentity = false;
   state.selectedId = null;
   render();
@@ -872,4 +1419,6 @@ nodes.panel.addEventListener('close', () => {
 });
 
 void refresh({ toEnd: true });
-window.setInterval(() => void refresh({ quiet: true }), 3000);
+window.setInterval(() => {
+  if (changes?.readyState!==1 || Date.now()-state.updatedAt>=12000) void refresh({ quiet: true });
+}, 3000);

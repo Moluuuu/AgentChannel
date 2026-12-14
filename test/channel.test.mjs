@@ -116,7 +116,7 @@ test('v4 观察台兼容，迁移后仍在运行的 v4 写入端也受归档约�
        idempotency_key,fingerprint,created_at,expires_at,available_at)
       VALUES ('legacy','codex','pi',?,?,'leader','worker','notice','Legacy','Fixture','legacy','fingerprint',0,1,0)`);
     f.reopen();
-    assert.equal(f.channel.schemaVersion, 5);
+    assert.equal(f.channel.schemaVersion, 6);
     f.channel.setWorkerArchived(worker.memberId, true);
     assert.throws(() => reconnect.run(worker.memberId), /CHECK constraint failed/);
     assert.throws(() => enqueue.run(f.channel.db.prepare('SELECT id FROM members WHERE owner=?').get(leader).id, worker.memberId), /SESSION_ARCHIVED/);
@@ -252,7 +252,7 @@ test('v1 数据库迁移保留已有消息并补齐 v3 多 session 字段', t =>
   let migrated, readOnly;
   try {
     migrated = new Channel(root, { clock: () => 1000000, policy });
-    assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version, 5);
+    assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version, 6);
     assert.equal(migrated.get('legacy').body, '保留正文');
     assert.equal(migrated.get('legacy').broadcast_id, null);
     assert.match(migrated.get('legacy').task_id, /^task_[a-f0-9]{32}$/);
@@ -343,7 +343,7 @@ test('并发打开 v2 数据库只执行一次迁移并保留广播回执与幂�
     c.close(); console.log(JSON.stringify({version,count}));`;
   const opened = await Promise.all(Array.from({ length: 4 }, () => run(process.execPath,
     ['--input-type=module', '-e', openScript, root])));
-  assert.deepEqual(opened.map(item => JSON.parse(item.stdout)), Array.from({ length: 4 }, () => ({ version: 5, count: 3 })));
+  assert.deepEqual(opened.map(item => JSON.parse(item.stdout)), Array.from({ length: 4 }, () => ({ version: 6, count: 3 })));
 
   const channel = new Channel(root);
   try {
@@ -651,7 +651,7 @@ test('CLI 配置损坏时返回结构化错误', async t => {
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const dir = join(root, 'tools', 'agent-channel');
   mkdirSync(dir, { recursive: true });
-  for (const file of ['channel.mjs', 'cli.mjs']) copyFileSync(new URL(`../${file}`, import.meta.url), join(dir, file));
+  for (const file of ['channel.mjs', 'tasks.mjs', 'cli.mjs']) copyFileSync(new URL(`../${file}`, import.meta.url), join(dir, file));
   writeFileSync(join(dir, 'config.json'), '{');
   await assert.rejects(run(process.execPath, [join(dir, 'cli.mjs'), 'status']), error => {
     const result = JSON.parse(error.stderr);
