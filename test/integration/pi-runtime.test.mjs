@@ -95,19 +95,27 @@ test('两个原生 Pi 进程完成重投与回执，Worker 在活跃轮次结束
       await allowTurnToFinish.promise;
     }
     const result = messages.at(-1).role === 'tool' ? messages.at(-2)?.tool_calls?.[0]?.function?.name : undefined;
-    const incoming = text.match(/消息ID=([^；]+)；任务ID=[^；]+；类型=(request|reply)；尝试=(\d+)/);
+    const incoming = text.match(/消息ID=([^；]+)；任务ID=[^；]+；类型=(request|reply|notice)；尝试=(\d+)/);
+    const reminder = text.match(/回执检查.*消息ID=([^；]+)；/);
+    const followUp = text.match(/parentMessageId=([a-f0-9-]{36})/);
     let call;
-    if (incoming) {
+    if (reminder && text.includes('agent_channel_reply') && !result &&
+        messages.some(m => JSON.stringify(m.content).includes('deliberately omit report'))) {
+      call = tool('reply', { id: reminder[1], outcome: 'blocked', body: 'Need user input' });
+    } else if (followUp && !result) {
+      call = tool('send', { kind: 'notice', key: 'follow-up', subject: 'Update', body: 'User resolved the blocker',
+        parentMessageId: followUp[1] });
+    } else if (incoming) {
       const [, id, kind, attempt] = incoming;
       if (id===interrupted) {
         res.on('close',modelAborted.resolve);
         modelStarted.resolve();
         return;
       }
-      if (kind !== 'request' || attempt !== '1' || text.includes('switch direction')) {
+      if (kind !== 'request' || attempt !== '1' || text.includes('switch direction') || text.includes('deliberately omit report')) {
         if (!result) call = tool('read', { id });
-        if (result === 'agent_channel_read') call = kind === 'request'
-          ? tool('reply', { id, outcome: 'completed', body: 'Pi worker received the request' }) : tool('ack', { id });
+        if (result === 'agent_channel_read' && kind === 'request' && !text.includes('deliberately omit report'))
+          call = tool('reply', { id, outcome: 'completed', body: 'Pi worker received the request' });
       }
     } else if (!result && text.includes('Start the Pi round trip')) {
       call = tool('send', { toMemberId: workerId, kind: 'request', key: 'pi-runtime-smoke',
@@ -140,13 +148,13 @@ test('两个原生 Pi 进程完成重投与回执，Worker 在活跃轮次结束
     assert.equal(members.length, 2);
     workerId = members.find(member => member.role === 'worker').id;
     const workerDone = (async () => {
-      await waitFor(worker.events, 'agent_end');
-      await waitFor(worker.events, 'agent_end', 30_000);
+      await waitFor(worker.events, 'agent_settled');
+      await waitFor(worker.events, 'agent_settled', 30_000);
     })();
-    const received = waitFor(leader.events, 'agent_end');
+    const received = waitFor(leader.events, 'agent_settled');
     const roundTrip = (async () => {
       await received;
-      await waitFor(leader.events, 'agent_end', 55_000);
+      await waitFor(leader.events, 'agent_settled', 55_000);
     })();
     await Promise.all([leader.prompt('Start the Pi round trip'), workerDone, roundTrip]);
     const [request] = channel.inbox(workerId);
@@ -161,8 +169,21 @@ test('两个原生 Pi 进程完成重投与回执，Worker 在活跃轮次结束
     assert.equal(reply.outcome, 'completed');
     assert.ok(reply.read_at);
     assert.equal(reply.status, 'acked');
+    assert.equal(reply.attempts, 1);
     const leaderOwner = channel.db.prepare("SELECT owner FROM members WHERE role='leader'").get().owner;
     const task=input=>channel.tasks.command(leaderOwner,input);
+    const reported = waitFor(worker.events, 'agent_settled');
+    const blocked = task({action:'create',key:'report',title:'Report check',body:'deliberately omit report',worker:workerId});
+    await reported;
+    assert.equal(channel.get(blocked.message).attempts, 1);
+    assert.equal(task({ action:'show', id:blocked.id }).state, 'blocked');
+    const update = waitFor(worker.events, 'agent_settled');
+    await worker.prompt('Continue after user approval');
+    await update;
+    const notices = channel.messages().filter(m => m.kind === 'notice' && m.parent_message_id === blocked.message);
+    assert.equal(notices.length, 1);
+    assert.equal(notices[0].task_id, blocked.id);
+    assert.equal(task({action:'show',id:blocked.id}).state, 'blocked');
     const job=task({action:'create',key:'correction',title:'Pi correction',body:'Hold until corrected',worker:workerId});
     interrupted=job.message;
     const aborted=waitFor(worker.events,'agent_end');

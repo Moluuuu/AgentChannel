@@ -22,7 +22,7 @@
 2. 创建一个空的本机目录，打开两个对话。一个任主会话，另一个任执行会话。两个会话都用这个目录通信，代码仍留在各自的工作区。
 3. [发送一条 HELLO-AC 测试消息](docs/getting-started/first-message.md)，核对原请求、关联回复和双方回执。
 
-已有项目请先看[升级说明](docs/getting-started/upgrading.md)。0.9.0 延续 Schema v6，移除了独立托管线程和旧手动 Skill。
+已有项目请先看[升级说明](docs/getting-started/upgrading.md)。从 0.9.0 升到 0.9.1 只需更新 Pi 扩展，原有通信目录和 Codex 插件可以继续使用。
 
 ## 日常使用
 

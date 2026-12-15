@@ -83,6 +83,14 @@ function piSession(projectRoot, sessionId, open, initialCwd = projectRoot) {
   };
 }
 const request = key => ({ to: 'pi', kind: 'request', key, subject: '测试请求', body: '只读检查并报告' });
+const emit = (f, name, event) => f.events.get(name)(event);
+const startDelivery = f => emit(f, 'message_start', { message: f.injected.at(-1)[0] });
+const normalEnd = f => emit(f, 'agent_end', { messages: [{ role: 'assistant', stopReason: 'stop' }] });
+const checkReceipt = f => emit(f, 'agent_before_settle', {
+  outcome: 'completed', entries: [], context: { canContinue: false, pendingMessages: [] },
+});
+const settle = (f, aborted = false) => emit(f, 'agent_settled', { aborted });
+const call = async (f, name, params) => (await f.tools.get('agent_channel_' + name).execute(name, params)).details;
 const lastNotification = f => f.notifications.at(-1)?.[0] ?? '';
 const lastStatus = f => {
   const [, widget] = f.statuses.at(-1) ?? [];
@@ -554,6 +562,190 @@ test('Pi 轮次结束却没有交回结果时，不再续租占住收件箱', as
   f.tick();
   assert.equal(f.injected.at(-1)[0].details.id, sent.id);
   assert.equal(f.channel.get(sent.id).attempts, 2);
+});
+
+test('Antigravity 使用可解析的 bridge_call_tool 包装，丢参不猜测当前消息', async t => {
+  const f = fixture(t);
+  f.ctx.model = { provider: 'antigravity', id: 'gemini-test' };
+  await f.connect();
+  const { id } = f.channel.send(f.codex, { ...request('bridge'), kind: 'notice' });
+  f.tick();
+  startDelivery(f);
+  const read = f.tools.get('agent_channel_read');
+  const parseExample = content => {
+    const envelope = JSON.parse(content.match(/直接使用 (.+?)。所有工具参数/)[1]);
+    assert.equal(envelope.name, 'agent_channel_read');
+    return JSON.parse(envelope.arguments_json);
+  };
+  const args = parseExample(f.injected[0][0].content);
+  assert.deepEqual(args, { id });
+  for (const name of ['read', 'reply', 'ack', 'send']) {
+    assert.throws(() => f.tools.get('agent_channel_' + name).prepareArguments({}),
+      { code: 'BRIDGE_ARGUMENTS_MISSING', message: /arguments_json/ });
+  }
+  await assert.rejects(call(f, 'read', read.prepareArguments({ id: 'wrong-message' })), { code: 'NOT_CURRENT' });
+  assert.equal(f.channel.get(id).read_at, null);
+  normalEnd(f);
+  assert.deepEqual(parseExample(checkReceipt(f).entries[0].content), args);
+  await call(f, 'read', read.prepareArguments(args));
+  normalEnd(f);
+  settle(f);
+  assert.equal(f.channel.get(id).status, 'acked');
+  assert.throws(() => read.prepareArguments({}), error => !error.message.includes(id));
+});
+
+test('普通 Pi 模型沿用直接参数和原始校验', async t => {
+  const f = fixture(t);
+  await f.connect();
+  f.channel.send(f.codex, request('direct'));
+  f.tick();
+  assert.doesNotMatch(f.injected[0][0].content, /bridge_call_tool/);
+  assert.deepEqual(f.tools.get('agent_channel_read').prepareArguments({}), {});
+});
+
+test('通知漏读只补一次提醒，同轮补读后正常结束只确认一次', async t => {
+  const f = fixture(t);
+  await f.connect();
+  const { id } = f.channel.send(f.codex, { ...request('notice'), kind: 'notice' });
+  f.tick();
+  startDelivery(f);
+  normalEnd(f);
+  assert.equal(checkReceipt(f).continue, true);
+  assert.equal(checkReceipt(f), undefined);
+  await call(f, 'read', { id });
+  normalEnd(f);
+  assert.equal(f.channel.get(id).status, 'inflight');
+  settle(f);
+  f.tick();
+  assert.equal(f.channel.get(id).status, 'acked');
+  assert.equal(f.injected.length, 1);
+  assert.equal(f.channel.events().filter(e => e.type === 'acked').length, 1);
+});
+
+test('中止、报错、用户插话和过期轮次都不能自动消费，重领需重新读取', async t => {
+  const f = fixture(t);
+  await f.connect();
+  const { id } = f.channel.send(f.codex, { ...request('interrupted'), kind: 'notice' });
+  f.tick();
+  startDelivery(f);
+  await call(f, 'read', { id });
+  normalEnd(f);
+  settle(f, true);
+  for (const reason of ['error', 'user', 'previous']) {
+    f.tick();
+    f.tick();
+    assert.equal(f.channel.get(id).status, 'inflight');
+    assert.ok(!f.injected.at(-1)[0].content.includes('只读检查并报告'));
+    startDelivery(f);
+    if (reason !== 'previous') await call(f, 'read', { id });
+    if (reason === 'user') emit(f, 'message_start', { message: { role: 'user' } });
+    emit(f, 'agent_end', { messages: [{ role: 'assistant', stopReason: reason === 'error' ? 'error' : 'stop' }] });
+    settle(f);
+    assert.equal(f.channel.get(id).acked_at, null);
+  }
+  f.tick();
+  f.tick();
+  startDelivery(f);
+  await call(f, 'read', { id });
+  normalEnd(f);
+  f.advance(POLICY.leaseMs);
+  settle(f);
+  assert.equal(f.channel.get(id).acked_at, null);
+  assert.match(lastNotification(f), /LEASE_FENCED/);
+});
+
+test('请求已读后必须交回真实结果，提醒不重派，忽略提醒仍保留任务', async t => {
+  const f = fixture(t);
+  f.ctx.model = { provider: 'antigravity', id: 'gemini-test' };
+  await f.connect();
+  const { id } = f.channel.send(f.codex, request('report'));
+  f.tick();
+  startDelivery(f);
+  await call(f, 'read', { id });
+  normalEnd(f);
+  const reminder = checkReceipt(f);
+  assert.match(reminder.entries[0].content, /agent_channel_reply/);
+  assert.doesNotMatch(reminder.entries[0].content, /agent_channel_read/);
+  assert.equal(checkReceipt(f), undefined);
+  settle(f);
+  f.tick();
+  assert.equal(f.channel.get(id).status, 'pending');
+  f.tick();
+  assert.equal(f.channel.get(id).attempts, 2);
+  assert.ok(!f.injected.at(-1)[0].content.includes('只读检查并报告'));
+  assert.equal(f.channel.receive(f.codex), null);
+});
+
+test('阻塞后重载并直接继续，补充汇报绑定原任务且不代替验收', async t => {
+  const f = fixture(t);
+  await f.connect();
+  const { id, task_id } = f.channel.send(f.codex, request('resume'));
+  f.tick();
+  await call(f, 'reply', { id, outcome: 'blocked', body: '等待用户' });
+  f.shutdown();
+  f.start();
+  const hint = emit(f, 'before_agent_start', { messageType: 'user' });
+  assert.ok(hint.message.content.includes(id));
+  emit(f, 'message_start', { message: { role: 'user' } });
+  emit(f, 'tool_call', { toolName: 'write' });
+  normalEnd(f);
+  assert.equal(checkReceipt(f).continue, true);
+  const params = { kind: 'notice', key: 'update', subject: '进展', body: '已继续', parentMessageId: id };
+  await assert.rejects(call(f, 'send', { ...params, toMemberId: '0'.repeat(32) }), { code: 'TASK_CHANGED' });
+  const notice = await call(f, 'send', params);
+  assert.equal(notice.task_id, task_id);
+  assert.equal(notice.parent_message_id, id);
+  assert.equal(f.channel.tasks.show(task_id).state, 'blocked');
+  settle(f);
+  assert.equal(emit(f, 'before_agent_start', { messageType: 'user' }), undefined);
+  await assert.rejects(call(f, 'send', params), { code: 'TASK_CHANGED' });
+  assert.equal(f.channel.messages().filter(m => m.kind === 'notice').length, 1);
+});
+
+test('待验收任务不会接管无关对话，明确引用后手动通知也会停止提醒', async t => {
+  const f = fixture(t);
+  await f.connect();
+  const { id, task_id } = f.channel.send(f.codex, request('review'));
+  f.tick();
+  await call(f, 'reply', { id, outcome: 'completed', body: '已提交' });
+  const begin = prompt => emit(f, 'before_agent_start', { messageType: 'user', prompt });
+  assert.equal(begin('无关问题'), undefined);
+  assert.ok(begin('继续 ' + task_id).message.content.includes(id));
+  await call(f, 'send', { kind: 'notice', key: 'manual', subject: '进展', body: '补充验证' });
+  assert.equal(begin('继续 ' + task_id), undefined);
+  assert.equal(f.channel.tasks.show(task_id).state, 'review');
+});
+
+test('Leader 终止后不能沿用之前的汇报上下文', async t => {
+  const f = fixture(t);
+  await f.connect();
+  const { id, task_id } = f.channel.send(f.codex, request('cancel'));
+  f.tick();
+  await call(f, 'reply', { id, outcome: 'blocked', body: '等待' });
+  emit(f, 'before_agent_start', { messageType: 'user' });
+  const task = f.channel.tasks.show(task_id);
+  f.channel.tasks.command(f.codex, { action: 'cancel', id: task_id, revision: task.revision, reason: '停止' });
+  await assert.rejects(call(f, 'send', { kind: 'notice', parentMessageId: id, key: 'test',
+    subject: '进度', body: '进度' }), { code: 'TASK_CHANGED' });
+  assert.equal(f.channel.messages().length, 2);
+});
+
+test('异步注入尚未开始时不误判空闲，失败后保留未读正文供重试', async t => {
+  const f = fixture(t);
+  await f.connect();
+  const { id } = f.channel.send(f.codex, request('async'));
+  const start = Promise.withResolvers();
+  const send = f.pi.sendMessage;
+  f.pi.sendMessage = () => start.promise;
+  f.tick();
+  f.tick();
+  assert.equal(f.channel.get(id).status, 'inflight');
+  start.reject(new Error('injection failed'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.channel.get(id).last_error, 'PI_INJECTION_FAILED');
+  f.pi.sendMessage = send;
+  f.tick();
+  assert.ok(f.injected.at(-1)[0].content.includes('只读检查并报告'));
 });
 
 test('Pi 可主动发请求、发布公告并上报当前模型', async t => {

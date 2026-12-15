@@ -2,12 +2,12 @@
 
 先让每个工具都能独立完成一次普通对话。Agent Channel 负责在本机传递任务，模型和登录由 Pi 或 Codex 自己管理。
 
-已有项目请先看[升级与备份](upgrading.md)。本页对应 0.9.0。若[正式发布页](https://github.com/Moluuuu/AgentChannel/releases/latest)尚未提供这个版本，可[从源码打包](../../CONTRIBUTING.md#build)，或使用发布页对应版本的文档。
+首次安装请从 [v0.9.1 发布页](https://github.com/Moluuuu/AgentChannel/releases/tag/v0.9.1) 下载对应安装包和 `SHA256SUMS`。已有项目请先看[升级与备份](upgrading.md)。
 
 | 想怎么用 | 需要下载 | 安装步骤 |
 | --- | --- | --- |
-| Pi 和 Pi | `agent-channel-pi-v0.9.0.tgz` | [安装 Pi 扩展](#pi) |
-| 两个 Windows Codex App 对话 | `agent-channel-desktop-v0.9.0-windows.zip` | [安装 Codex 插件](#codex-app) |
+| Pi 和 Pi | `agent-channel-pi-v0.9.1.tgz` | [安装 Pi 扩展](#pi) |
+| 两个 Windows Codex App 对话 | `agent-channel-desktop-v0.9.1-windows.zip` | [安装 Codex 插件](#codex-app) |
 | Pi 和 Windows Codex App | 上述两个文件 | 两端各安装一次 |
 
 ## 准备环境
@@ -21,31 +21,37 @@
 
 ## Pi
 
-先安装 [Pi](https://pi.dev/)，用 `pi --version` 确认可用。本项目使用 Pi 1.10.0 验证。仅使用 Pi 可以跳过整个 Codex 部分。
+先安装 [Pi](https://pi.dev/)，用 `pi --version` 检查版本。建议使用 Pi 1.10.0 或支持回合结束事件的兼容版本。仅使用 Pi 可以跳过整个 Codex 部分。
 
 **Windows PowerShell**
 
 ```powershell
-$piRoot = Join-Path $HOME 'AgentChannelPackages/pi-0.9.0'
-New-Item -ItemType Directory -Path $piRoot -Force | Out-Null
-tar -xzf ./agent-channel-pi-v0.9.0.tgz -C $piRoot
+$piRoot = Join-Path $HOME 'AgentChannelPackages/pi-0.9.1'
+New-Item -ItemType Directory -Path $piRoot -ErrorAction Stop | Out-Null
+tar -xzf ./agent-channel-pi-v0.9.1.tgz -C $piRoot
 if ($LASTEXITCODE) { throw '解压失败' }
 node (Join-Path $piRoot 'package/bin/check.mjs') pi
-if ($LASTEXITCODE) { throw '请先修复上面的环境问题' }
-pi install (Join-Path $piRoot 'package')
 ```
 
 **macOS 和 Linux**
 
 ```sh
-dest="$HOME/AgentChannelPackages/pi-0.9.0"
-mkdir -p "$dest" &&
-  tar -xzf ./agent-channel-pi-v0.9.0.tgz -C "$dest" &&
-  node "$dest/package/bin/check.mjs" pi &&
-  pi install "$dest/package"
+dest="$HOME/AgentChannelPackages/pi-0.9.1"
+mkdir -p "$HOME/AgentChannelPackages" && mkdir "$dest" &&
+  tar -xzf ./agent-channel-pi-v0.9.1.tgz -C "$dest" &&
+  node "$dest/package/bin/check.mjs" pi
 ```
 
-在受信任的工作区启动 Pi，或在空闲会话执行 `/reload`。输入 `/channel version`，应该显示 `0.9.0` 和 `schema: 6`。如遇同名工具冲突，用 `pi list` 核对全局和项目级来源，只保留一份扩展。
+**注册扩展**　预检通过后，在同一终端运行对应命令。升级用户请先按[升级步骤](upgrading.md)取消旧注册。
+
+| 终端 | 命令 |
+| --- | --- |
+| PowerShell | `pi install (Join-Path $piRoot 'package')` |
+| macOS / Linux | `pi install "$dest/package"` |
+
+在受信任的工作区启动 Pi，或在空闲会话执行 `/reload`。输入 `/channel version`，核对 `version` 为 `0.9.1`、`schema` 为 `6`、`piDelivery` 为 `settled-v2`。如遇同名工具冲突，用 `pi list` 核对全局和项目级来源，只保留一份扩展。
+
+使用 Antigravity ACP 时，先确认桥接扩展能调用 Pi 的通道工具。遇到空参数提示请看[工具参数格式](../reference/pi.md#通过-antigravity-acp-调用工具)。
 
 ## Codex App
 
@@ -54,8 +60,8 @@ mkdir -p "$dest" &&
 在 PowerShell 7 里执行以下命令。预检和后台服务使用相同的 `codex.exe` 查找逻辑。
 
 ```powershell
-$market = Join-Path $env:LOCALAPPDATA 'AgentChannelPackages/desktop-0.9.0'
-Expand-Archive -LiteralPath ./agent-channel-desktop-v0.9.0-windows.zip -DestinationPath $market -ErrorAction Stop
+$market = Join-Path $env:LOCALAPPDATA 'AgentChannelPackages/desktop-0.9.1'
+Expand-Archive -LiteralPath ./agent-channel-desktop-v0.9.1-windows.zip -DestinationPath $market -ErrorAction Stop
 node (Join-Path $market 'plugins/agent-channel-desktop/bin/check.mjs') desktop
 if ($LASTEXITCODE) { throw '请先修复上面的环境问题' }
 $codexBin = if ($env:AGENT_CHANNEL_CODEX_BIN) { $env:AGENT_CHANNEL_CODEX_BIN } else { (Get-Command codex.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source }

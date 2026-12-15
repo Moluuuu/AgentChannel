@@ -34,6 +34,12 @@ A successful explicit connect stores its binding in a sidecar beside the persist
 
 The Pi manifest registers only the extension. This allows one reviewed tool package to be installed by Pi without copying the protocol implementation into each business project.
 
+Pi matches a custom delivery by message ID and attempt. A successful read in that run can authorize a fallback ACK for a notice or result at `agent_settled`, subject to the original lease and a clean stop. A request always requires an explicit result. Before settlement Pi can append one receipt reminder without acquiring a new lease. A failed or interrupted attempt may still be retried. Previously read or unconfirmed deliveries use a short recovery prompt and retain the original body for the read tool.
+
+For Antigravity, the adapter includes the current ID in a serialized `bridge_call_tool` example. The bridge discards unknown outer keys before Pi can validate the arguments. An empty call therefore cannot safely identify the intended delivery. Tool preparation returns a formatting error and leaves the delivery unchanged. After the current attempt has been read, a missing-result reminder requests only the reply.
+
+Direct Worker turns can reference the most recently handled Leader request. A supplemental notice is linked to the original request and checked against the current task revision and Leader in the enqueue transaction. It leaves the task state and previous outcome intact. Relevance and authorization to share a result remain the caller's responsibility.
+
 ### Codex desktop session
 
 The Windows Desktop plugin ships a single copy of the channel core, its entry point, a local Web control, and a wake relay. It stores bindings, project Active/Done settings, and wake receipts in a separate local control database. Only explicitly bound sessions in Active projects with a matching current endpoint owner are eligible. The relay checks the exact thread's writer via Windows Restart Manager, uses `codex queue` without `--resume`, and opens the official thread link only when the pending message's target is observed unloaded. It does not own a Codex runtime. The loopback control API requires a matching origin for mutations. Project mode updates the hub control database, and Worker management uses core transactions in the registered project database. The standalone observer exposes the read-only routes.

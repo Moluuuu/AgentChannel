@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.1 (2026-12-15)
+
+- Pi can acknowledge a read notice or result when the matching run finishes normally. Missing results trigger one reminder before retry. Requests still require an explicit reply.
+- A Worker can link a follow-up notice to the original Leader request after user input. This preserves the earlier outcome and leaves acceptance to the Leader.
+- Antigravity receives a correctly encoded `bridge_call_tool` example with the current message ID. Empty arguments produce a formatting hint. Reminders skip a second read when the request was already read.
+- [Upgrade Pi from 0.9.0](docs/getting-started/upgrading.md) without migrating schema v6 or reinstalling Desktop.
+
 ## 0.9.0 (2026-12-15)
 
 - Separate the shared queue, SDK, Pi, Windows Desktop plugin and dashboard. Keep the CLI compatibility entry and schema v6.

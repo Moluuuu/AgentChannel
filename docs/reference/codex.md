@@ -4,7 +4,7 @@
 
 ```powershell
 node scripts/build-desktop.mjs
-codex plugin marketplace add (Join-Path (Get-Location).Path 'dist/build-0.9.0/desktop-marketplace')
+codex plugin marketplace add (Join-Path (Get-Location).Path 'dist/build-0.9.1/desktop-marketplace')
 codex plugin add agent-channel-desktop@agent-channel-local
 ```
 
@@ -27,7 +27,7 @@ Pi 确认连接或恢复成功后会登记通信目录。Windows 默认使用 `%
 
 ## Codex Hooks
 
-默认构建包含 Hooks。仅需基础投递时可用 `node scripts/build-desktop.mjs --without-hooks` 生成 `dist/build-0.9.0/desktop-basic-marketplace`。两种构建只安装一个。
+默认构建包含 Hooks。仅需基础投递时可用 `node scripts/build-desktop.mjs --without-hooks` 生成 `dist/build-0.9.1/desktop-basic-marketplace`。两种构建只安装一个。
 
 首次安装带 Hooks 的版本后，在 Codex App 的 Settings → Hooks 审阅插件。Codex 保存对当前 Hook 的信任，正常收发、切换对话和重启 Hub 无需逐次确认。新增 Hook、修改定义或更新插件包内的文件后，Codex 可能要求重新审阅。看到 `modified` 或 `untrusted` 时，对应 Hook 会被跳过，直到你审阅并信任。详见 [Codex Hooks 文档](https://developers.openai.com/codex/hooks/)。
 

@@ -4,7 +4,7 @@
 
 Use Node.js 24+ and npm. The runtime has no third-party npm dependencies. Run the commands from the repository root.
 
-- `npm run build:desktop` creates a local marketplace under `dist/build-0.9.0/desktop-marketplace`. Use `npm run build:desktop -- <empty-directory>` to choose a different directory.
+- `npm run build:desktop` creates a local marketplace under `dist/build-<version>/desktop-marketplace`. Use `npm run build:desktop -- <empty-directory>` to choose a different directory.
 - `npm run package` builds the Windows marketplace ZIP, Pi TGZ and SHA256SUMS under `dist/v<version>/`. Use `npm run package -- <new-directory>` for another build. Requires Windows tar.exe or zip on Unix. Keep only builds that exit successfully and include both checksums. No credentials or network publishing are required.
 - The project keeps an explicit file list for Pi in `package.json` and for Desktop in `src/adapters/codex-desktop/files.mjs`. Keep local settings and development fixtures out of both packages.
 

@@ -1,6 +1,6 @@
 {
   "name": "agent-channel",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "description": "A local, durable collaboration channel for Pi, Codex, and other agent harnesses",
   "private": true,
   "type": "module",
