@@ -37,3 +37,10 @@
 - [Pi](docs/reference/pi.md) · [Codex App](docs/reference/codex.md) · [CLI 与消息协议](docs/reference/cli.md)
 - [支持范围](docs/STATUS.md) · [架构设计](docs/development/architecture.md) · [安全说明](SECURITY.md)
 - [贡献指南](CONTRIBUTING.md) · [报告问题](https://github.com/Moluuuu/AgentChannel/issues/new/choose) · [MIT 许可](LICENSE)
+
+## AI 协作声明
+
+为了让多个开发会话直接分派任务、交回结果，[Moluuuu](https://github.com/Moluuuu) 发起了 Agent Channel，负责产品方向和实际使用验收。从最初的原型到正式发布，以下两个模型先后通过 Codex 参与了设计与开发。
+
+- **GPT-6.2 Sol** 参与设计和实现本地消息队列、投递回执、Pi 扩展与 Codex App 插件，打通了不同工作目录下的会话通信。
+- **GPT-6.3 Astra** 参与完善任务分派、进度跟踪与纠偏机制，重构了 Web 看板和项目结构，并验证了 Pi 与 Codex App 的四种收发组合。
