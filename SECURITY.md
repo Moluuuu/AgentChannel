@@ -4,7 +4,7 @@
 
 Agent Channel is currently a local, single-user collaboration tool. It does not provide authentication or authorization between operating-system users. Anyone who can access a project directory or its local observation page can access the channel data available there.
 
-Do not send secrets, credentials, cookies, private keys, or real `.env` values through the channel. Keep `.agent-channel/` out of version control; a managed Codex home may contain authentication state.
+Do not send secrets, credentials, cookies, private keys, or real `.env` values through the channel. Keep `.agent-channel/` out of version control. Protect queue backups and any legacy host data.
 
 The observation server must remain bound to loopback. Do not expose it on a LAN or the public internet without a separately reviewed authentication and authorization design.
 

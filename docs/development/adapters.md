@@ -1,0 +1,5 @@
+# Adapter SDK
+
+A future adapter should map a harness's stable session ID, role/provider metadata, lifecycle heartbeat, message injection, read/ack/reply, and optional interruption capability onto the core contract. Adapters must report capabilities honestly: a polling CLI, a process-level extension, and a Desktop plugin do not have equivalent wake or interruption behavior.
+
+Adapter v1 is exported by `src/sdk/adapter.mjs`. Call `openAdapter({project,provider,role,sessionId,sessionName,model})` with an explicit absolute root. Keep one instance per main session. Drive heartbeat from the host. Call receive({idle:true}) at idle, read after injection, renew during work and use the returned attempt-bound reply, ack or nack callbacks. Progress takes revision, progress, direction and an optional blocker. Check control() at safe boundaries. Only call stopped(intent.revision) after the matching execution has ended. Disconnect at shutdown. External hosts implement their own wake and interruption capabilities. See test/integration/release.test.mjs for an independent provider exercising this contract.

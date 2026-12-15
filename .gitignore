@@ -12,3 +12,8 @@ npm-debug.log*
 *.bak-*
 *.local.md
 /agentChannelReadme.md
+
+# Local contributor instructions and pre-0.9 personal Pi renderer
+/AGENTS.md
+/pi-indicator.mjs
+*.local.mjs

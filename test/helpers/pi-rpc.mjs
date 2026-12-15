@@ -8,9 +8,9 @@ export const extension = process.env.AGENT_CHANNEL_TEST_PI_EXTENSION ??
 export const waitFor = (events, event, timeout = 16_000) =>
   once(events, event, { signal: AbortSignal.timeout(timeout) }).then(([value]) => value);
 
-export function launchPi(piCli, project, home, tools = 'agent_channel_send,agent_channel_read,agent_channel_reply,agent_channel_ack', { session } = {}) {
+export function launchPi(piCli, project, home, tools = 'agent_channel_send,agent_channel_read,agent_channel_reply,agent_channel_ack', { session, installed = false } = {}) {
   const child = spawn(process.execPath, [piCli, '--mode', 'rpc', '--approve', ...(session ? ['--session', session] : ['--no-session']),
-    '--model', 'fixture/smoke', '--no-extensions', '--extension', extension, '--tools', tools], {
+    '--model', 'fixture/smoke', ...(installed ? [] : ['--no-extensions', '--extension', extension]), '--tools', tools], {
     cwd: project, env: { ...process.env, PI_CODING_AGENT_DIR: home, AGENT_CHANNEL_DESKTOP_DATA: home }, windowsHide: true,
     stdio: ['pipe', 'pipe', 'pipe'],
   });

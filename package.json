@@ -1,27 +1,42 @@
 {
   "name": "agent-channel",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "A local, durable collaboration channel for Pi, Codex, and other agent harnesses",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=24.0.0" },
-  "bin": { "agent-channel": "./cli.mjs" },
-  "exports": { ".": "./adapter.mjs", "./core": "./channel.mjs" },
-  "scripts": {
-    "test": "node --test test/*.test.mjs",
-    "test:web-browser": "node --test test/web-browser.test.mjs",
-    "web:update": "node web-ui.mjs update",
-    "web:rollback": "node web-ui.mjs rollback",
-    "web:status": "node web-ui.mjs status",
-    "build:desktop": "node build-desktop-plugin.mjs",
-    "test:codex-host": "node --test test/codex-host.test.mjs",
-    "test:pi-runtime": "node --test test/pi-runtime.test.mjs",
-    "test:pi-codex-runtime": "node --test test/pi-codex-runtime.test.mjs",
-    "test:codex-leader-runtime": "node --test test/codex-leader-pi-workers.test.mjs"
+  "engines": {
+    "node": ">=24.0.0"
   },
-  "keywords": ["agent-channel", "pi-package", "codex", "agents", "messaging"],
+  "bin": {
+    "agent-channel": "./bin/agent-channel.mjs"
+  },
+  "exports": {
+    ".": "./src/sdk/adapter.mjs",
+    "./core": "./src/core/channel.mjs"
+  },
+  "scripts": {
+    "test": "node --test \"test/*/*.test.mjs\"",
+    "test:web-browser": "node --test test/web/web-browser.test.mjs",
+    "web:update": "node scripts/update-web.mjs update",
+    "web:status": "node scripts/update-web.mjs status",
+    "web:rollback": "node scripts/update-web.mjs rollback",
+    "build:desktop": "node scripts/build-desktop.mjs",
+    "package": "node scripts/package.mjs",
+    "test:mixed": "node --test test/integration/desktop-pi.test.mjs",
+    "test:codex-host": "node --test test/adapters/desktop-hooks.test.mjs",
+    "test:pi-runtime": "node --test test/integration/pi-runtime.test.mjs"
+  },
+  "keywords": [
+    "agent-channel",
+    "pi-package",
+    "codex",
+    "agents",
+    "messaging"
+  ],
   "pi": {
-    "extensions": ["./.pi/extensions/agent-channel.ts"],
+    "extensions": [
+      "./.pi/extensions/agent-channel.ts"
+    ],
     "skills": []
   },
   "peerDependencies": {
@@ -31,22 +46,22 @@
   },
   "files": [
     ".pi/extensions/agent-channel.ts",
-    "adapter.mjs", "channel.mjs", "cli.mjs", "tasks.mjs", "maintenance.mjs",
-    "managed-codex.mjs", "project-registry.mjs", "pi-adapter.mjs", "pi-indicator.mjs",
-    "codex-supervisor.mjs", "web.mjs", "web-assets.mjs", "web-ui.mjs",
-    "config.json",
-    "public/",
-    "README.md",
-    "CONTRIBUTING.md",
-    "SECURITY.md",
-    "CHANGELOG.md",
-    "docs/architecture.md",
-    "docs/STATUS.md",
-    "docs/acceptance.md",
-    "docs/installation.md",
-    "docs/reference.md",
-    "skills/agent-channel/",
-    "docs/operations.md",
-    "docs/pi-zentui-status.md"
+    "cli.mjs",
+    "bin/agent-channel.mjs",
+    "bin/check.mjs",
+    "src/core/channel.mjs",
+    "src/core/tasks.mjs",
+    "src/core/registry.mjs",
+    "src/core/defaults.json",
+    "src/core/maintenance.mjs",
+    "src/sdk/adapter.mjs",
+    "src/adapters/pi/adapter.mjs",
+    "src/adapters/pi/indicator.mjs",
+    "src/web/server.mjs",
+    "src/web/assets.mjs",
+    "src/web/public/app.js",
+    "src/web/public/index.html",
+    "src/web/public/app.css",
+    "scripts/update-web.mjs"
   ]
 }

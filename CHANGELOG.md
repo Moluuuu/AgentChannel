@@ -1,8 +1,14 @@
 # Changelog
 
+## 0.9.0 (2026-12-15)
+
+- Separate the shared queue, SDK, Pi, Windows Desktop plugin and dashboard. Keep the CLI compatibility entry and schema v6.
+- Remove the standalone Codex Skill, Supervisor and managed-only commands. The Desktop plugin still includes its own Skill and cooperative task corrections. Check [existing bindings](docs/getting-started/upgrading.md) before switching.
+- Add pre-install checks and separate Pi and Desktop packages built from explicit file lists. Follow the [first message guide](docs/getting-started/first-message.md) to verify both receipts.
+
 ## 0.8.0 (2026-12-14)
 
-**Upgrade required:** stop writers and use the [offline migration procedure](docs/operations.md) for each v5 queue before connecting a 0.8.0 client. Keep the verified backup.
+**Upgrade required:** stop writers and use the [offline migration procedure](docs/getting-started/upgrading.md) for each v5 queue before connecting a 0.8.0 client. Keep the verified backup.
 
 ### Collaboration and deployment
 
